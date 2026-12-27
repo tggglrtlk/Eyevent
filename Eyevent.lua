@@ -1838,6 +1838,255 @@ do
 	end)
 end
 
+-- MOVEMENT: DBD MOVEMENT. Камера тянется за игроком и чуть заносится в поворотах.
+-- Style: New - режим из v9, Classic - ровно тот же, что был в v8, Silk - самый плавный (камера плывёт, шагов и лестниц не чувствует),
+-- Drone - как съёмка с дрона: большая дуга и глубокий крен в поворотах.
+-- v12: пружины считаются точной формулой, поэтому движение одинаковое на 30 и на 300 FPS; части тела ищутся один раз,
+-- а луч до стены пускается не каждый кадр. Раньше на каждый кадр уходило несколько таблиц и поисков
+local DbdMod
+do
+	local dbd = {off = Vector3.zero, vel = Vector3.zero, roll = 0, conn = nil, w = 0}
+	-- пружина без накопления ошибки: x - где сейчас, v - скорость, w - быстрота, z - вязкость (1 - без перелёта)
+	local function spr(x, v, goal, w, z, dt)
+		local d = x - goal
+		if z >= 0.999 then
+			local e = math.exp(-w * dt)
+			local t = (v + d * w) * dt
+			return goal + (d + t) * e, (v - t * w) * e
+		end
+		local wd = w * math.sqrt(1 - z * z)
+		local e, c, s = math.exp(-z * w * dt), math.cos(wd * dt), math.sin(wd * dt) / wd
+		return goal + (d * c + (v + d * (z * w)) * s) * e, (v * c - (v * (z * w) + d * (w * w)) * s) * e
+	end
+
+	-- режим из версии 8, формулы не менялись
+	local function classic(dt, cam, root)
+		local v = root.AssemblyLinearVelocity
+		local flat = V3(v.X, 0, v.Z)
+		local lagK, swayK = DbdMod.v.Lag, DbdMod.v.Sway
+		local target = -flat * (0.09 * lagK)
+		local stiff = 55
+		local damp = 2 * math.sqrt(stiff) * 0.55
+		local acc = (target - dbd.off) * stiff - dbd.vel * damp
+		dbd.vel += acc * dt
+		dbd.off += dbd.vel * dt
+		local lat = flat:Dot(cam.CFrame.RightVector)
+		local targetRoll = math.clamp(-lat * 0.004 * swayK, -0.08, 0.08)
+		dbd.roll += (targetRoll - dbd.roll) * (1 - math.exp(-dt * 6))
+		return dbd.off, dbd.roll
+	end
+
+	local s = {}
+	local function reset()
+		local o = Vector3.zero
+		s = {mv = o, mv2 = o, acc = o, off = o, vel = o, roll = 0, rollV = 0, dip = 0, dipV = 0, ph = 0, turn = 0, turn2 = 0, step = 0, fall = 0, t = 0, free = math.huge, wait = 0}
+		dbd.off, dbd.vel, dbd.roll = o, o, 0
+	end
+	reset()
+	-- общее для новых режимов: сглаженная скорость, приземление, поворот камеры
+	local function sense(dt, cf, root, hum, soft)
+		local v = root.AssemblyLinearVelocity
+		s.t += dt
+		-- скорость сглаживаем (физика дрожит), а очень большую сжимаем, чтобы камера не улетала
+		local flat = V3(v.X, 0, v.Z)
+		local m = flat.Magnitude
+		if m > 0.01 then
+			flat *= math.min(1, 20 / m + 0.3 * math.max(0, 1 - 20 / m))
+		end
+		local before = s.mv
+		s.mv = s.mv:Lerp(flat, ease(dt, soft))
+		local push = (s.mv - before) / dt
+		if push.Magnitude > 140 then
+			push = push.Unit * 140
+		end
+		s.acc = s.acc:Lerp(push, ease(dt, 9))
+		-- приземление: камера проседает и мягко возвращается
+		local air = hum.FloorMaterial == Enum.Material.Air
+		if air then
+			s.fall = math.max(s.fall, -v.Y)
+		elseif s.fall > 0 then
+			if s.fall > 16 then
+				s.dipV -= math.min(9, s.fall * 0.11) * DbdMod.v.Landing
+			end
+			s.fall = 0
+		end
+		local look = cf.LookVector
+		local yaw = math.atan2(-look.X, -look.Z)
+		local rate = s.yaw and ((yaw - s.yaw + math.pi) % TAU - math.pi) / dt or 0
+		s.yaw = yaw
+		return v, m, air, math.min(1, m / 18), rate
+	end
+	-- режим New. Камеру только сдвигаем и кренит: куда ты смотришь, она не меняет, поэтому прицел не уводит
+	local function modern(dt, cam, root, hum)
+		local o, cf = DbdMod.v, cam.CFrame
+		local v, m, air, run, rate = sense(dt, cf, root, hum, 14)
+		-- вбок камера отстаёт сильнее, чем вперёд; рывок и торможение добавляют веса
+		local right = cf.RightVector
+		local across = s.mv:Dot(right)
+		local goal = -(s.mv * 0.058 + right * (across * 0.03) + s.acc * 0.0075) * o.Lag * 1.25 + V3(0, math.clamp(-v.Y * 0.011, -0.8, 0.8) * o.Lag, 0)
+		s.off, s.vel = spr(s.off, s.vel, goal, 7.9, 0.73, dt)
+		s.dip, s.dipV = spr(s.dip, s.dipV, 0, 11.4, 0.66, dt)
+		-- шаги: восьмёрка с высотой, привязана к скорости бега
+		s.step += ((air and 0 or run) - s.step) * ease(dt, 7)
+		s.ph += dt * (3.2 + 0.36 * math.min(m, 34)) * (m > 0.5 and 1 or 0)
+		local bobK, calm = s.step * o["Step Bob"], (1 - run) * 0.05 * o.Breath
+		local side = math.sin(s.ph) * 0.075 * bobK + math.noise(s.t * 0.45, 3) * calm + o.Shoulder
+		local up = (0.05 - math.abs(math.cos(s.ph)) * 0.1) * bobK + math.sin(s.t * 1.5) * calm * 0.5 + s.dip
+		-- крен: от движения вбок и от поворота камеры, на пружине, поэтому без рывков
+		s.turn += (math.clamp(rate, -5, 5) * run - s.turn) * ease(dt, 6)
+		s.roll, s.rollV = spr(s.roll, s.rollV, math.clamp(-across * 0.0042 + s.turn * 0.011, -0.1, 0.1) * o.Sway, 8.4, 0.78, dt)
+		return s.off + right * side + V3(0, up, 0), s.roll + math.sin(s.ph) * 0.006 * bobK
+	end
+	-- режим Drone: камера летит следом по широкой дуге, в повороте уходит наружу и глубоко кренится, на скорости набирает высоту
+	local function drone(dt, cam, root, hum)
+		local o, cf = DbdMod.v, cam.CFrame
+		local v, _, _, run, rate = sense(dt, cf, root, hum, 5)
+		local right = cf.RightVector
+		s.turn += (math.clamp(rate, -5, 5) - s.turn) * ease(dt, 4)
+		s.turn2 += (s.turn - s.turn2) * ease(dt, 5)
+		local goal = (s.mv * -0.13 + right * (s.turn2 * 0.42)) * o.Lag + V3(0, (0.9 * run + math.clamp(-v.Y * 0.02, -1.2, 1.2)) * o.Lag, 0)
+		s.off, s.vel = spr(s.off, s.vel, goal, 3.6, 0.82, dt)
+		s.dip, s.dipV = spr(s.dip, s.dipV, 0, 7, 0.8, dt)
+		s.roll, s.rollV = spr(s.roll, s.rollV, math.clamp(-s.mv:Dot(right) * 0.0062 + s.turn2 * 0.045, -0.2, 0.2) * o.Sway, 4.6, 0.8, dt)
+		-- лёгкое парение винтов
+		local float = 0.09 * o.Breath
+		return s.off + right * (math.noise(s.t * 0.5, 2) * float + o.Shoulder) + V3(0, s.dip * 0.6 + math.noise(s.t * 0.62, 6) * float, 0), s.roll + 0.006 * o.Breath * math.noise(s.t * 0.4, 14)
+	end
+	local MODES = {modern, classic, drone}
+
+	-- СГЛАЖИВАНИЕ ВЗГЛЯДА (Look Smooth). Камера Roblox каждый кадр отсчитывает поворот от того, что стоит в CFrame, поэтому перед ней
+	-- возвращаем настоящий взгляд, а после неё показываем сглаженный. Так мышь и палец не теряют чувствительность
+	local HOOK = "AreVisualsLook"
+	local function unhook()
+		if dbd.hook then
+			dbd.hook, s.raw, s.rot = false, nil, nil
+			pcall(function()
+				RunService:UnbindFromRenderStep(HOOK)
+			end)
+		end
+	end
+	local function hook()
+		if dbd.hook == nil or dbd.hook == false then
+			dbd.hook = pcall(function()
+				RunService:BindToRenderStep(HOOK, Enum.RenderPriority.Camera.Value - 1, function()
+					local cam = workspace.CurrentCamera
+					if cam and s.raw and not AV.filming then
+						cam.CFrame = s.raw
+					end
+				end)
+			end)
+		end
+		return dbd.hook
+	end
+
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	local body = {} -- части тела ищем один раз на персонажа
+	local function find()
+		local char = player.Character
+		if body.char ~= char or not body.root or not body.root.Parent or not body.hum or not body.hum.Parent then
+			body.char, body.root, body.hum, body.head = char, char and char:FindFirstChild("HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid"), char and char:FindFirstChild("Head")
+			rp.FilterDescendantsInstances = {char}
+		end
+		return body.root, body.hum
+	end
+	local function dbdStep(dt)
+		local cam = workspace.CurrentCamera
+		local root, hum = find()
+		if not cam or not root or not hum then
+			return
+		end
+		if AV.filming then
+			s.raw, s.rot = nil, nil -- идёт повтор: камера занята
+			return
+		end
+		dt = math.clamp(dt, 1e-4, 1 / 20)
+		-- включение и выключение плавные, без скачка камеры
+		dbd.w = math.clamp(dbd.w + (DbdMod.enabled and dt * 3 or -dt * 4), 0, 1)
+		if dbd.w <= 0 and not DbdMod.enabled then
+			dbd.conn:Disconnect()
+			dbd.conn = nil
+			unhook()
+			return
+		end
+		local style = DbdMod.v.Style
+		local k = dbd.w * dbd.w * (3 - 2 * dbd.w)
+		local cf = cam.CFrame
+		if style > 2 then
+			-- взгляд сглаживаем вокруг головы, поэтому персонаж остаётся в центре кадра
+			local look = DbdMod.v["Look Smooth"] * k
+			if look > 0.01 and hook() then
+				s.raw = cf
+				local head = body.head and body.head.Position or root.Position + V3(0, 1.5, 0)
+				local far = (cf.Position - head).Magnitude
+				local turn = cf.Rotation
+				-- от первого лица задержка почти незаметная, чтобы прицел не плавал
+				local rate = 46 - 38 * look ^ 0.6 * (far < 1.5 and 0.45 or 1)
+				s.rot = s.rot and s.rot:Lerp(turn, ease(dt, rate)) or turn
+				local aim = cf.Position + cf.LookVector * far
+				cf = CFrame.new(aim - s.rot.LookVector * far) * s.rot
+				cam.CFrame = cf
+			elseif s.raw then
+				unhook()
+			end
+		elseif dbd.hook then
+			unhook()
+		end
+		local off, roll = MODES[style](dt, cam, root, hum)
+		off *= k
+		if style ~= 2 then
+			local eye = cf.Position
+			-- от первого лица сдвиг почти убираем, иначе видно себя изнутри
+			local head = body.head
+			if head and (eye - head.Position).Magnitude < 1.5 then
+				off *= 0.2
+			end
+			-- камера не должна проходить сквозь стену. Пока стены рядом нет, проверяем её раз в несколько кадров
+			local far = off.Magnitude
+			if far > 0.05 then
+				s.wait -= dt
+				if s.wait <= 0 or s.free < math.huge then
+					local way = off.Unit
+					local hit = workspace:Raycast(eye, way * (far + 1.2), rp)
+					s.free, s.wait = hit and math.max(0, (hit.Position - eye).Magnitude - 0.35) or math.huge, 0.05
+				end
+				if far > s.free then
+					off = off.Unit * s.free
+				end
+			end
+		end
+		cam.CFrame = (cf + off) * CFrame.Angles(0, 0, roll * k)
+	end
+
+	DbdMod = Module({
+		name = "DBD Movement",
+		cat = "Movement",
+		settings = {
+			{type = "list", name = "Style", options = {"New", "Classic", "Drone"}, default = 1}, -- Classic = как было в v8, Drone - камера летит следом
+			{type = "slider", name = "Lag", min = 0, max = 1, step = 0.05, default = 0.6},
+			{type = "slider", name = "Sway", min = 0, max = 1, step = 0.05, default = 0.5},
+			{type = "slider", name = "Look Smooth", min = 0, max = 1, step = 0.05, default = 0.4}, -- Drone: взгляд тоже поворачивается плавно. 0 - выключить
+			{type = "slider", name = "Step Bob", min = 0, max = 1, step = 0.05, default = 0.45},
+			{type = "slider", name = "Landing", min = 0, max = 1, step = 0.05, default = 0.5},
+			{type = "slider", name = "Breath", min = 0, max = 2, step = 0.1, default = 1},
+			{type = "slider", name = "Shoulder", min = -2, max = 2, step = 0.1, default = 0}, -- камера из-за плеча
+		},
+		onToggle = function(on)
+			if on and not dbd.conn then
+				reset()
+				dbd.w = 0
+				dbd.conn = link(RunService.RenderStepped, dbdStep)
+			end
+		end,
+		onChange = function(name)
+			if name == "Style" then
+				unhook()
+				reset()
+			end
+		end,
+	})
+end
+
 -- SCREEN: STATS, COLOR FILTER, FOV, SPEED LINES, CINEMA BARS
 do
 	local function speedOf()
@@ -5754,7 +6003,7 @@ function AV.buildMenu()
 		["Text Ring"] = {"Вокруг тебя кружится кольцо из твоей надписи. Текст пишешь сам", "Your text spins around you"},
 		["Cold Breath"] = {"У тебя изо рта идёт пар, как зимой на морозе", "Breath you can see in the cold"},
 		["Power Up"] = {"Зажми клавишу, и ты копишь энергию, а потом выпускаешь её красивым взрывом", "Charge up and burst with power"},
-		["DBD Movement"] = {"Бежишь как выживший в DBD: тело с весом, разворот дугой, наклон в поворот, оглядка через плечо и мягкая тяжёлая камера за спиной", "Weighty running like a DBD survivor"},
+		["DBD Movement"] = {"Камера как в DBD: тянется за тобой, чуть заносится в поворотах и покачивается на шагах. Три вида: New, Classic и Drone", "The camera drags and leans"},
 		["Motion Blur"] = {"Когда резко крутишь камеру, картинка красиво смазывается, как в кино", "Blur on fast camera turns"},
 		["Wind Trails"] = {"Когда ты бежишь, за твоими руками летят струи воздуха", "Streams of air behind your hands"},
 		["Run Circle"] = {"Когда ты бежишь, под ногами появляется красивый светящийся круг", "A circle under your feet"},
@@ -5824,7 +6073,7 @@ function AV.buildMenu()
 		["Emote Run"] = {"Ты бежишь и одновременно танцуешь любую эмоцию. Это видят все", "Run with any emote"},
 		["Funny Walk"] = {"Меняет походку: зомби, маг, пингвин, краб и другие. Это видят все", "Zombie, mage and penguin walks"},
 		["Smooth Picture"] = {"Камера двигается мягко и чуть живёт, на резких поворотах лёгкое размытие, дальний план не в фокусе, свет мягко светится. Каждую часть можно убавить или выключить", "Soft living camera, blur and depth like a movie"},
-		Moonwalk = {"Бежишь как обычно, а персонаж плавно едет спиной вперёд и ходит вправо-влево. Скорость не меняется", "Walk forward, look back"},
+		Moonwalk = {"Бежишь вперёд, а персонаж смотрит назад и его дёргает, как в DBD. Можно плавно или резко", "Walk forward, look back"},
 		Ballerina = {"Персонаж быстро крутится на месте, как балерина", "Spin on the spot"},
 		Faint = {"Персонаж смешно падает на землю, будто потерял сознание", "Faint and get up"},
 		["Bonk Stick"] = {"Даёт в руки биту или молот. G это удар, зажми G, и будет мощный удар двумя руками", "Bat and hammer hits. Hold G for a big one"},
@@ -5850,7 +6099,7 @@ function AV.buildMenu()
 		["Memory"] = {"Запомни, в каком порядке загорались клетки, и повтори", "Repeat the order of flashing tiles"},
 		["Click Speed"] = {"Сколько раз в секунду ты умеешь кликать", "How many times per second can you click"},
 		["Snake"] = {"Змейка прямо в игре. Стрелки или свайп", "Classic snake: arrows or swipe"},
-		["Smooth Run"] = {"Супер плавный бег: тело, руки с ногами и камера перетекают из одного движения в другое без рывков. Скорость не меняется", "Soft body turns, leaning and a smooth camera. Speed stays the same"},
+		["Smooth Run"] = {"Персонаж разворачивается плавной дугой, наклоняется в поворот, руки с ногами и камера двигаются мягко. Скорость не меняется", "Soft body turns, leaning and a smooth camera. Speed stays the same"},
 		["Replay"] = {"Нажми U, и последние секунды покажутся как кино: замедление и съёмка с разных сторон. Побежал или ранили – повтор сразу закроется", "Press U to watch your last seconds as a movie"},
 		["My Day"] = {"Итоги дня карточками: сколько пробежал, твой маршрут, прыжки, любимые функции и уровень. Готово для видео", "Your day in the game as story cards"},
 		["Bright Night"] = {"В темноте становится видно, как если прибавить яркость. Вокруг тебя мягкий свет, его видишь только ты", "Makes dark places brighter"},
@@ -5858,10 +6107,8 @@ function AV.buildMenu()
 		["Emote Wheel"] = {"Держи Y, веди мышкой к эмоции и отпусти. На телефоне кнопка на экране. Эмоции впиши любые", "Hold Y, point at an emote and let go"},
 		["Quick Chat"] = {"Готовые фразы в чат: нажми L и цифру или коснись фразы. Текст можно поменять на свой", "Press L and a number to send a ready phrase"},
 		["Compass"] = {"Стороны света сверху экрана. Клавиша P ставит метку там, где ты стоишь: видно, куда идти и сколько метров", "A compass with your own mark. Press P to place it"},
-		["Water Walk"] = {"Идёшь по воде: от каждого шага круги и брызги, вода плещется под ногами", "Ripples and splashes under your feet"},
 		["Screen Frame"] = {"Края экрана живые: огонь, синий огонь, иней, молнии или дым", "Burning, frosty or electric screen edges"},
 		["Campfire"] = {"Ставит перед тобой костёр: поленья, живой огонь, искры, дым и треск. Свет дрожит на всём вокруг", "Places a real looking campfire in front of you"},
-		["Tornado"] = {"Огромный смерч бродит вдалеке, внизу пыль и обломки, внутри сверкают молнии", "A huge tornado wanders far away"},
 		["Asteroid Belt"] = {"Через небо тянется пояс каменных глыб, каждая крутится сама", "Tumbling asteroids across the sky"},
 		["Element Body"] = {"Ты становишься стихией: горишь, искришь, стынешь, дымишь или течёшь", "Your body burns, freezes, sparks, smokes or flows"},
 		["Object Outline"] = {"Подсказка для новичков: обводка и подпись у палет, окон, генераторов и выходов. Только когда их и так видно, за стеной ничего не покажет", "White outline on pallets and other objects you can already see. Nothing shows through walls"},
@@ -5876,7 +6123,6 @@ function AV.buildMenu()
 		["Air Paint"] = {"Рисуешь светом прямо в воздухе. Держи V и веди мышкой, на телефоне нажми карандаш", "Draw with light in the air. Hold V and move the mouse, or tap the pencil"},
 		["Shadow Clones"] = {"Рядом встают твои двойники из тени, золота или льда и повторяют всё за тобой", "Copies of you made of shadow, gold or ice repeat your moves"},
 		["Floating Rocks"] = {"Камни вокруг тебя отрываются от земли и парят, будто от твоей силы", "Rocks around you lift off the ground and float"},
-		Jetpack = {"Надевает на спину ранец: в прыжке из него бьёт огонь и валит дым. Прыжок можно повесить на свою клавишу, а сам ранец спрятать", "A pack on your back that roars in a jump"},
 		["Custom FPS"] = {"Ставит твой предел FPS и держит его ровно, без скачков", "Your own FPS limit, steady"},
 		["Frame Sync"] = {"Подгоняет кадры под твой монитор: картинка плавнее, а комп меньше греется", "Frames follow your monitor, less heat"},
 		["Render Quality"] = {"Меняет качество графики Roblox сильнее, чем обычные настройки", "Roblox graphics quality"},
@@ -5923,7 +6169,7 @@ function AV.buildMenu()
 		["Self Chams"] = "ghost", Skinchanger = "mask", Hitbox = "cube", ["Custom Model"] = "mask", ["Player Glow"] = "sun", ["Element Hands"] = "fire", ["Text Ring"] = "text", ["Cold Breath"] = "snow", ["Power Up"] = "Boost",
 		["DBD Movement"] = "camera", ["Motion Blur"] = "camera", ["Run Circle"] = "target", ["Body Trail"] = "Boost", ["Camera Motion"] = "camera", ["Living Path"] = "leaf", ["Sky Dive"] = "cloud", ["Idle Cinema"] = "camera", ["Living Body"] = "Player",
 		["China Hat"] = "crown", Halo = "halo", Wings = "wing", Tentacles = "tent", Weapons = "sword", Aura = "fire", Footsteps = "foot", Afterimage = "ghost", Cape = "flag", ["Spirit Pet"] = "paw", Orbit = "infinity", ["Glow Orbs"] = "Effects",
-		Cursor = "target", Birds = "wing", ["Sky Giant"] = "moon", ["Air Fish"] = "drop", ["Smooth Run"] = "Movement", ["Replay"] = "camera", ["My Day"] = "clock", ["Bright Night"] = "moon", ["Living Lamps"] = "sun", ["Emote Wheel"] = "dance", ["Quick Chat"] = "text", ["Compass"] = "target", ["Nicknames"] = "Player", ["Water Walk"] = "drop", ["Screen Frame"] = "fire", ["Campfire"] = "fire", ["Tornado"] = "wind", ["Asteroid Belt"] = "moon", ["Element Body"] = "fire", ["Object Outline"] = "cube", ["Server Tools"] = "World", ["Video Mode"] = "camera", ["Stopwatch"] = "clock", ["Notes"] = "text", ["Christmas Tree"] = "leaf", ["Garland"] = "sun", ["In Hand"] = "fire", ["Santa Sleigh"] = "cloud", ["Snowballs"] = "snow", ["New Year Timer"] = "clock", ["Skill Check"] = "target", ["Bombs"] = "skull", ["Reaction"] = "Boost", ["Aim Trainer"] = "target", ["Memory"] = "palette", ["Click Speed"] = "Boost", ["Snake"] = "infinity", Butterflies = "wing", ["Streamer Mode"] = "Player", ["Sky Lanterns"] = "World", ["Sky Strike"] = "constel", ["Time Stop"] = "clock", ["Air Paint"] = "palette", ["Shadow Clones"] = "ghost", ["Floating Rocks"] = "cube", Jetpack = "fire",
+		Cursor = "target", Birds = "wing", ["Sky Giant"] = "moon", ["Air Fish"] = "drop", ["Smooth Run"] = "Movement", ["Replay"] = "camera", ["My Day"] = "clock", ["Bright Night"] = "moon", ["Living Lamps"] = "sun", ["Emote Wheel"] = "dance", ["Quick Chat"] = "text", ["Compass"] = "target", ["Nicknames"] = "Player", ["Screen Frame"] = "fire", ["Campfire"] = "fire", ["Asteroid Belt"] = "moon", ["Element Body"] = "fire", ["Object Outline"] = "cube", ["Server Tools"] = "World", ["Video Mode"] = "camera", ["Stopwatch"] = "clock", ["Notes"] = "text", ["Christmas Tree"] = "leaf", ["Garland"] = "sun", ["In Hand"] = "fire", ["Santa Sleigh"] = "cloud", ["Snowballs"] = "snow", ["New Year Timer"] = "clock", ["Skill Check"] = "target", ["Bombs"] = "skull", ["Reaction"] = "Boost", ["Aim Trainer"] = "target", ["Memory"] = "palette", ["Click Speed"] = "Boost", ["Snake"] = "infinity", Butterflies = "wing", ["Streamer Mode"] = "Player", ["Sky Lanterns"] = "World", ["Sky Strike"] = "constel", ["Time Stop"] = "clock", ["Air Paint"] = "palette", ["Shadow Clones"] = "ghost", ["Floating Rocks"] = "cube", 
 		Target = "target", ["Hit Effects"] = "Boost", ["Kill Effects"] = "skull", Constellations = "constel",
 		Skybox = "cloud", ["Weather Moods"] = "cloud", Snow = "snow", ["Jump Circles"] = "target", ["Sky Shaders"] = "sun", Graphics = "eye", ["Sky Fall"] = "leaf", ["Landing Impact"] = "foot", ["Time Control"] = "clock", ["Ground Fog"] = "Movement", ["Real Materials"] = "layers", ["Wet World"] = "drop",
 		["HD Sky"] = "cloud", ["Real Clouds"] = "cloud", ["Real Water"] = "drop", ["Lens Flare"] = "sun", Fireworks = "Effects", Puddles = "drop", Rainbow = "halo", ["Air Lines"] = "Movement", ["God Rays"] = "sun", ["Living Wind"] = "Movement", ["Air Dust"] = "Effects", ["Grass Field"] = "leaf", ["Soft Shadows"] = "layers", Scenes = "eye",
@@ -5935,7 +6181,7 @@ function AV.buildMenu()
 	}
 	-- перевод названий: слева английское, справа русское
 	local LANG = {m = {}, s = {}}
-	for k, str in pairs({m = [==[AFK Saver=Экономия в AFK|Afterimage=Шлейф-копии|Air Dust=Пыль в воздухе|Air Lines=Линии в воздухе|Aspect Ratio=Растяг экрана|Aura=Аура|Aurora=Северное сияние|Auto Focus=Автофокус|Auto Optimizer=Автооптимизация|Background FPS=FPS в свёрнутом окне|Ballerina=Балерина|Banana Peel=Банановая кожура|Birds=Птицы|Black Hole=Чёрная дыра|Body Trail=След от тела|Bonk Stick=Бонк-дубинка|Camera Look=Стиль камеры|Camera Motion=Живая камера|Cape=Плащ|Car=Машина|Cartoon Run=Мультяшный бег|China Hat=Китайская шляпа|Click Effects=Эффекты клика|Cold Breath=Пар изо рта|Color Filter=Цветофильтр|Comet=Комета|Configs=Конфиги|Constellations=Созвездия|Copycat=Повторюшка|Cosmic Show=Космическое шоу|Creepy Stare=Жуткий взгляд|Crosshair=Прицел|Cursor=Курсор|Cursor Trail=След курсора|Custom FPS=Свой FPS|Custom Model=Свой персонаж|DBD Movement=Бег как в DBD|Detail Cull=Убрать мелочи вдали|Distance Cull=Скрыть дальнее|Dyson Sphere=Сфера Дайсона|Effect Cull=Скрыть дальние эффекты|Element Hands=Стихия в руках|Emote Run=Бег с эмоцией|FOV=Угол обзора|FPS Boost=Буст FPS|FPS Doctor=FPS-доктор|Faint=Обморок|Fast Lighting=Лёгкий свет|Fireworks=Салют|Footsteps=Следы ног|Frame Sync=Ровные кадры|Funny Walk=Смешная походка|Galaxy=Галактика|Glow Orbs=Светящиеся шарики|God Rays=Лучи солнца|Graphics=Графика|Grass Field=Поле травы|Ground Fog=Туман у земли|HD Sky=HD-небо|Halo=Нимб|Health Pulse=Пульс здоровья|Hide Players=Скрыть игроков|Hit Effects=Эффекты удара|Hitbox=Хитбокс|Idle Cinema=Кино при простое|Jetpack=Джетпак|Jump Circles=Круги от прыжка|Keystrokes=Кнопки на экране|Kill Effects=Эффекты убийства|Landing Impact=Удар при падении|Lens Drops=Капли на экране|Lens Flare=Блики объектива|Light Meshes=Лёгкие модели|Light UI=Лёгкий интерфейс|Living Body=Живое тело|Living Path=Живая тропа|Living Wind=Живой ветер|Menu Key=Клавиша меню|Menu Style=Вид меню|Meteor Shower=Метеоритный дождь|Milky Way=Млечный Путь|Moon=Луна|Moonwalk=Лунная походка|Motion Blur=Размытие движения|Nebula=Туманность|No Blur=Без размытия|No Clouds=Без облаков|No Grass=Без травы|No Highlights=Без подсветки|No Lights=Без ламп|No PBR=Без PBR|No Particles=Без частиц|No Post Effects=Без фильтров игры|No Reflections=Без отражений|No Shadows=Без теней|No Textures=Без текстур|Orbit=Орбита|Physics Saver=Экономия физики|Planet=Планета|Player Glow=Свечение игрока|Player LOD=Игроки вдали проще|Potato Graphics=Графика-картошка|Power Up=Прокачка силы|Puddles=Лужи|Pulsar=Пульсар|Quasar=Квазар|Rainbow=Радуга|Real Clouds=Живые облака|Real Materials=Реальные материалы|Real Water=Реальная вода|Render Quality=Качество картинки|Run Circle=Круг при беге|Scenes=Готовые сцены|Self Chams=Подсветка себя|Simple Avatars=Простые аватары|Simple Water=Простая вода|Skinchanger=Смена скина|Sky Dive=Полёт в падении|Sky Fall=Падает с неба|Sky Shaders=Шейдеры неба|Skybox=Своё небо|Small Shadows=Мелкие тени|Smart Effects=Умные эффекты|Smart Quality=Умное качество|Snow=Снег|Soft Shadows=Мягкие тени|Solar Eclipse=Солнечное затмение|Sound Cull=Скрыть дальние звуки|Space Light=Свет от космоса|Spirit Pet=Питомец|Star Cluster=Звёздное скопление|Star Dust=Звёздная пыль|Star Merger=Слияние звёзд|Stats=Статистика|Sun=Солнце|Supernova=Сверхновая|TON 618=TON 618|Target=Цель|Tentacles=Щупальца|Text Ring=Кольцо из текста|Theme=Тема|Time Control=Время суток|UI Cull=Скрыть лишний интерфейс|Vampire Star=Звезда-вампир|Watermark=Надпись Eyevent|Weapons=Летающее оружие|Weather Moods=Погода|Wet World=Мокрый мир|Wind Trails=Следы ветра|Wings=Крылья|Wormhole=Кротовая нора|Zoom=Зум|Time Stop=Остановка времени|Air Paint=Рисование в воздухе|Shadow Clones=Двойники|Floating Rocks=Парящие камни|Sky Giant=Гигант в небе|Air Fish=Рыбы в воздухе|Sky Strike=Удар с неба|Butterflies=Бабочки|Sky Lanterns=Небесные фонарики|Streamer Mode=Режим стримера|Christmas Tree=Ёлка|Garland=Гирлянда на тебе|In Hand=В руке|Santa Sleigh=Сани Санты|Snowballs=Снежки|New Year Timer=До Нового года|Skill Check=Скилл-чеки|Bombs=Бомбы|Reaction=Реакция|Aim Trainer=Прицел|Memory=Память|Click Speed=Скорость клика|Server Tools=Серверы|Video Mode=Режим съёмки|Stopwatch=Секундомер|Notes=Заметки|Smooth Run=Плавный бег|Replay=Повтор|My Day=Мой день|Bright Night=Яркая ночь|Living Lamps=Живые лампы|Emote Wheel=Колесо эмоций|Quick Chat=Быстрые фразы|Compass=Компас|Water Walk=Ходьба по воде|Screen Frame=Рамка экрана|Campfire=Костёр|Tornado=Торнадо|Asteroid Belt=Пояс астероидов|Element Body=Тело стихии|Object Outline=Обводка предметов|Nicknames=Ники игроков|Smooth Picture=Плавная картинка]==], s = [==[3D Clothes=3D-одежда|3D Previews=3D-картинки|Accent=Главный цвет|Accessories=Аксессуары|Air=Воздух|Air Streams=Потоки воздуха|Alive=Живость|Amount=Количество|Angle=Угол|Any Green Floor=Любой зелёный пол|Area=Площадь|Attacks=Атаки|Avoid Walls=Обходить стены|Back To Right Shift=Вернуть Right Shift|Bend=Изгиб|Bend Under You=Гнётся под тобой|Best Lighting=Лучший свет|Blur=Размытие|Blur Near=Размытие вблизи|Blurred Near=Мутно вблизи|Body Light=Свет от тела|Breath=Дыхание|Breathe=Дышит|Breathing=Дыхание|Brightness=Яркость|Burst=Вспышка|By Itself=Само|Camera Shake=Тряска камеры|Camera Zoom=Приближение камеры|Car=Машина|Catalog Dance=Танец из каталога|Catch Any Emote=Ловить любую эмоцию|Center Dot=Точка в центре|Character=Персонаж|Charge Time=Время зарядки|Check This Game=Проверить эту игру|Click Pop=Отклик на клик|Click Sound=Звук клика|Click To Swing=Бить по клику|Clouds=Облака|Color=Цвет|Color 2=Цвет 2|Color Light=Цветной свет|Colors=Цвета|Companion=Спутник|Configs=Конфиги|Copy Jumps=Повторять прыжки|Copy Turns=Повторять повороты|Corners=Углы|Count=Количество|Count (0 = auto)=Количество (0 - само)|Counter=Счётчик|Cover Ground=Накрыть землю|Cracks=Трещины|Cursor=Курсор|Cycle=Цикл|Cycle Speed=Скорость смены|Damage Numbers=Цифры урона|Darkness=Темнота|Day Cycle=Смена дня|Debris=Обломки|Density=Густота|Depth of Field=Глубина резкости|Details=Детали|Direction=Направление|Distance=Расстояние|Double=Двойной|Drift=Дрейф|Drips=Капли|Drop One=Бросить одну|Dry Indoors=Сухо в домах|Dust=Пыль|Dust Glow=Свечение пыли|Echo=Эхо|Effects Glow=Свечение эффектов|Element=Стихия|Emote Props=Предметы в эмоциях|Engine Sound=Звук мотора|Eruptions=Извержения|Exhaust=Выхлоп|Eye Adaptation=Привыкание глаз|Eye Contact=Смотрит в глаза|FPS=FPS|Fade Colors=Перелив цвета|Falling Matter=Падающее вещество|Feet On Steps=Ноги на ступенях|Fill=Заливка|Filter=Фильтр|Find Emote=Найти эмоцию|Fireballs=Огненные шары|Fix Top 3=Исправить топ-3|Flame=Пламя|Flap=Взмах|Flash=Вспышка|Flat Clothes=Плоская одежда|Flow=Течение|Focus On=Фокус на|Fog Banks=Клубы тумана|Follow Me=За мной|Follow Mouse=За мышкой|Follow Sun=За солнцем|Formation=Построение|Freeze After=Замереть через|From=Откуда|Fur=Шерсть|Game Blur=Размытие игры|Game Depth of Field=Глубина резкости игры|Gap=Зазор|Gas Halo=Газовое кольцо|Glass=Стекло|Glow=Свечение|Grain=Зерно|Ground Dust=Пыль с земли|Ground Glow=Свет на земле|Grow On Speed=Растёт от скорости|Gusts=Порывы|HD Pixels=Чёткие пиксели|HUD In Menu Color=Панели в цвет меню|Hair Motion=Движение волос|Hand Trails=Следы от рук|Haze=Дымка|Head Dot=Точка на голове|Headlights=Фары|Heal Glow=Свет лечения|Health Bar=Полоса здоровья|Heat Glow=Жар|Height=Высота|Help Reach It=Помочь дотянуть|Hide After=Скрыть через|Hit Flash=Вспышка удара|Hold On Run=Держать на бегу|Hold Pose=Держать позу|Hole Color=Цвет дыры|Host Galaxy=Своя галактика|Hour=Час|Idle Sway=Покачивание|In Front=Спереди|Info=Инфо|Info Card=Карточка|Intensity=Сила|Intro=Заставка|Intro Sound=Звук заставки|Item=Предмет|Jerk Angle=Угол рывка|Jerk Speed=Скорость рывка|Jets=Струи|Joint Color=Цвет суставов|Jump Kick=Толчок прыжка|Keep FPS=Держать FPS|Keep Friends=Оставить друзей|Keep Players=Оставить игроков|Keep Sharp=Держать чёткость|Key=Клавиша|Keys Per Second=Нажатий в секунду|Kind=Тип|Lag=Отставание|Land On Floor=Падать на пол|Landing=Приземление|Language=Язык|Leaf Amount=Количество листьев|Lean=Наклон|Leaves=Листья|Left Element=Стихия левой руки|Legs=Ноги|Length=Длина|Level=Уровень|Life=Живость|Lifetime=Время жизни|Light=Свет|Light Beams=Лучи света|Light Effects=Световые эффекты|Light Spots=Пятна света|Light The Map=Освещать карту|Limit=Предел|Line Width=Толщина линий|Living Background=Живой фон|Living Light=Живой свет|Load last on start=Включать последний при запуске|Lock Size=Размер замка|Logo Entrance=Как прилетает аватарка|Look=Вид|Look Around=Осматриваться|Look Away=Смотреть в сторону|Look Smooth=Плавный взгляд|Low Meshes=Простые модели|Lumps=Комки|Mark=Метка|Material=Материал|Max=Максимум|Max Players=Максимум игроков|Memory=Память|Menu Color=Цвет меню|Menu Layout=Вид меню|Layout=Вид меню|Min Damage=Минимальный урон|Min Level=Минимальный уровень|Min Size=Минимальный размер|Min Speed=Минимальная скорость|Mirror Ball=Зеркальный шар|Mode=Режим|Model=Модель|Monitor=Монитор|Moon At Night=Луна ночью|Moons=Спутники|Motion=Движение|Motion Blur=Размытие движения|Mouse Clicks=Клики мыши|Move Spread=Разброс на ходу|Movement=Движение|Moving Moon=Луна движется|My Death=Моя смерть|NPCs=NPC|Names=Имена|Nature=Природа|Neon Color=Цвет неона|Next Key=Клавиша «дальше»|Next Player=Следующий игрок|Next Target=Следующая цель|Nick=Ник|No Accessories=Без аксессуаров|No Shadows=Без теней|Notifications=Уведомления|Nova Flashes=Вспышки новой|Object Glow=Свет предметов|On Death=При смерти|On Leave=При выходе|On Me=На мне|On Speed=От скорости|Only In Cold=Только на холоде|Only Standing=Только стоя|Opacity=Плотность|Open Emotes=Открыть эмоции|Open Menu=Открыть меню|Open Sky Only=Только под небом|Opening=Открытие|Other Players=Другие игроки|Outline=Обводка|Output=Вывод|Own Color=Свой цвет|Own Paint=Своя краска|Pace=Темп|Paint=Раскраска|Paint Sharper=Чётче краски|Palette=Палитра|Panels=Панели|Part Size=Размер деталей|Path=Путь|Pattern=Узор|Pause=Пауза|Performance=Производительность|Pet=Питомец|Phase=Фаза|Pieces=Куски|Ping=Пинг|Place=Место|Play From The Start=Сначала|Players=Игроки|Popups=Всплывашки|Pose=Поза|Position=Положение|Power=Сила|Power Hit=Мощный удар|Preset=Готовый набор|Preview Window=Окошко с персонажем|Prominences=Протуберанцы|Quality=Качество|Radius=Радиус|Rain Curtain=Стена дождя|Rain Drops=Капли дождя|Rainbow=Радуга|Random Ways=Разные пути|Range=Дальность|Ratio=Соотношение|Real Colors=Реальные цвета|Real Time=Реальное время|Reflections=Отражения|Repeat=Повторять|Rim=Кромка|Rings=Кольца|Rotate=Вращать|Run Legs=Ноги при беге|Running Light=Бегущий огонёк|Save In Menu=Экономить в меню|Scale=Размер меню|Scan Lines=Полосы экрана|Scene=Сцена|Screen Button=Кнопка на экране|Second Color=Второй цвет|See Through=Видно сквозь стены|Session=Время в игре|Shake=Тряска|Share Me=Показывать меня другим|Sharp Zone=Чёткая зона|Shift Lock=Shift Lock|Shine=Блеск|Shoot=Стрелять|Shooting Stars=Падающие звёзды|Shot=Выстрел|Shoulder=Плечо|Show=Показывать|Show Others=Видеть других|Show Closer Than=Показывать ближе чем|Show Me Now=Показать сейчас|Shuffle Every=Менять каждые|Simple Glass=Простое стекло|Size=Размер|Skid Marks=Следы шин|Skin=Оформление|Sky=Небо|Slip Power=Сила скольжения|Smoke=Дым|Smooth=Плавность|Snow=Снег|Soft Colors=Мягкие цвета|Soft Light=Мягкий свет|Soft Shadows=Мягкие тени|Sound=Звук|Sound Volume=Громкость|Sounds=Звуки|Source=Источник|Sparkle=Блёстки|Sparks=Искры|Speed=Скорость|Speed Feel=Чувство скорости|Speed Zoom=Зум от скорости|Spin=Вращение|Squash=Сплющивание|Star=Звезда|Star Size=Размер звёзд|Stars=Звёзды|Start Below=Начать ниже|Steady FPS=Ровный FPS|Step Bob=Качка шага|Step Ripples=Круги от шагов|Stone=Камень|Stop Emote=Остановить эмоцию|Stop Key=Клавиша «стоп»|Streak=Полоса|Strength=Сила|Strike=Удар|Style=Стиль|Sun Side=Сторона солнца|Suspension=Подвеска|Sway=Качание|Sway Speed=Скорость качания|Swing=Замах|Tag=Значок над головой|Target FPS=Нужный FPS|Targets=Сколько целей|Team Colors=Цвета команд|Tell The Rate=Показать частоту|Tempo=Темп|Text=Текст|Text Outlines=Обводка текста|Thickness=Толщина|Through Walls=Сквозь стены|Tiles=Плитки|Tilt=Наклон|Tilt Head=Наклон головы|Time=Время|Top Color=Цвет верха|Top Speed=Макс. скорость|Torn Star=Разорванная звезда|Trail=След|Trail Glow=Свет следа|Trail Length=Длина следа|Trails=Следы|Transparency=Прозрачность|Tricks=Трюки|Turn everything off=Выключить всё|Turns Per Second=Оборотов в секунду|Type=Тип|Underglow=Подсветка дна|Unlimited=Без предела|Unload script=Убрать скрипт|Videos=Видео|Wait=Ждать|Walk=Ходьба|Wave=Волна|Waves=Волны|Weapon=Оружие|Weather=Погода|Weight=Вес|Wetness=Влажность|What blurs my screen?=Что мылит экран?|Wheel Size=Размер колёс|Where=Где|Who=Кто|Wide View=Широкий вид|Width=Ширина|Wind=Ветер|Wind Lines=Линии ветра|Window Key=Клавиша окна|Wood=Дерево|Words=Слова|Your FPS=Твой FPS10 Seconds=10 секунд|100 Hz=100 Гц|120 Hz=120 Гц|144 Hz=144 Гц|165 Hz=165 Гц|180 Hz=180 Гц|240 Hz=240 Гц|30 Hz=30 Гц|45 Hz=45 Гц|60 Hz=60 Гц|75 Hz=75 Гц|90 Hz=90 Гц|All In Turn=Все по очереди|Always=Всегда|Always Flap=Машут всегда|Anamorphic=Кино-блик|Angel=Ангел|Angel HD=Ангел HD|Archangel=Архангел|Arms Back=Руки назад|Around=Вокруг|Arrow=Стрелка|Arrows=Стрелки|Ash=Пепел|Astronaut=Космонавт|At Night=Ночью|Atom=Атом|Aurora=Сияние|Auto=Само|Autumn=Осень|Autumn Leaves=Осенние листья|Avatar=Аватар|Axolotl=Аксолотль|Baby Dragon=Дракончик|Baguette=Багет|Balanced=Средне|Balloons=Шарики|Banana=Банан|Bare Feet=Босиком|Barred=С перемычкой|Baseball Bat=Бита|Bat=Летучая мышь|Bathtub=Ванна|Battle Axe=Боевой топор|Bee=Пчела|Behind=Сзади|Behind The Back=Из-за спины|Behind You=За тобой|Big Ape=Большая обезьяна|Black Hole=Чёрная дыра|Blades=Лезвия|Blaster=Бластер|Blizzard=Метель|Blood=Кровь|Blood Moon=Кровавая луна|Blood Raven=Кровавый ворон|Blossom=Цветение|Blue=Синий|Blue Giant=Голубой гигант|Boba=Боба-чай|Bolt=Молния|Bone Spine=Костяной хребет|Bones=Кости|Boots=Ботинки|Boss Pigeon=Голубь-босс|Both=Оба|Both Hands=Обе руки|Brackets=Скобки|Bright=Ярко|Bubble=Пузырь|Bubbles=Пузыри|Bubbly=Пузыристый|Bumper Car=Машинка из парка|Bundle ID=ID набора|Bunny=Кролик|Bunny Hop=Прыжки кролика|Butterflies=Бабочки|Butterfly=Бабочка|Cactus=Кактус|Calm=Спокойно|Candle Rite=Обряд свечей|Candy=Конфета|Captain=Капитан|Carbon=Карбон|Cards=Карточки|Cartoon=Мультик|Cash=Деньги|Cat=Кот|Catwalk=Подиум|Chains=Цепи|Chainsaw=Бензопила|Chaotic=Хаос|Chess=Шахматы|Chevron=Галочка|Chromatic=Радужный|Circle=Круг|City World=Город-планета|Classic=Классика|Claw=Коготь|Clear=Ясно|Clock=Часы|Clockwork=Механизм|Coins=Монеты|Cold Air=Холодный воздух|Cold Cinema=Холодное кино|Columns=Колонки|Comet=Комета|Comic=Комикс|Compass=Компас|Cone Boss=Босс-конус|Confetti=Конфетти|Confident=Уверенно|Constellation=Созвездие|Coral=Коралл|Cosmic=Космос|Cowboy=Ковбой|Crab=Краб|Crack=Трещина|Crackle=Треск|Crane=Журавль|Crimson=Багровый|Cross=Крест|Crown=Корона|Crystal=Кристалл|Crystal Cone=Кристальный конус|Crystal Shards=Осколки кристалла|Crystals=Кристаллы|Cucumber=Огурец|Cursed Flame=Проклятое пламя|Cyber=Кибер|Cyber Katana=Кибер-катана|DNA=ДНК|Dagger=Кинжал|Dandelion=Одуванчик|Dark Rift=Тёмный разлом|Demon=Демон|Desert World=Пустыня|Diamond=Алмаз|Diamonds=Алмазы|Digital=Цифровой|Divine=Божественный|Dome=Купол|Donuts=Пончики|Dot=Точка|Dragon=Дракон|Dragon Cannon=Пушка дракона|Dragon HD=Дракон HD|Dragonfly=Стрекоза|Dreamy=Как во сне|Drift Coupe=Дрифт-купе|Drifting=Плывёт|Drill=Дрель|Drizzle=Морось|Drone=Дрон|Droplet=Капля|Drunk=Пьяный|Duck=Утка|Dust Away=Рассыпаться|Eagle=Орёл|Earth=Земля|Economy=Экономно|Electric=Ток|Embers=Угольки|Emerald=Изумруд|Emperor=Император|Energy Ribbons=Ленты энергии|Equalizer=Эквалайзер|Eye=Глаз|Fairy=Фея|Fallen=Падший|Fan=Веер|Fast=Быстро|Feathers=Перья|Fedora=Федора|Feet=Ноги|Fire=Огонь|Firebird=Жар-птица|Fireflies=Светлячки|Firefly=Светлячок|Firework=Салют|Flat=Плоско|Float=Парит|Flower=Цветок|Flower Crown=Венок|Flowers=Цветы|Foam Hammer=Поролоновый молот|Fog=Туман|Fogged Glass=Запотевшее стекло|Folded=Сложены|ForceField=Силовое поле|Forest=Лес|Four Dots=Четыре точки|Four Parts=Четыре части|Fox Spirit=Дух лисы|Free=Свободно|Freeze=Заморозка|Frog=Лягушка|From Above=Сверху|From Below=Снизу|From The Left=Слева|Frost=Иней|Frozen=Лёд|Frozen Spear=Ледяное копьё|Frying Pan=Сковородка|Full=Полный|Full Turn=Полный оборот|Galaxy=Галактика|Game Sky=Небо игры|Gargoyle=Горгулья|Gas Giant=Газовый гигант|Gem=Самоцвет|Geometry=Геометрия|Ghost=Призрак|Ghosts=Призраки|Giant Fish=Огромная рыба|Giant Lollipop=Огромный леденец|Glitch=Глитч|Glitch Cubes=Глитч-кубы|Gold=Золото|Golden Dragon=Золотой дракон|Golden Hour=Золотой час|Golden Wyrm=Золотой змей|Golem=Голем|Golf Club=Клюшка|Gradient=Градиент|Grand Design=Большая спираль|Grasping Hands=Хватающие руки|Grass=Трава|Gravestone=Надгробие|Greatsword=Двуручный меч|Green Leaves=Зелёные листья|Guard=Охрана|Guitar=Гитара|Gulls=Чайки|Hail=Град|Halberd=Алебарда|Halo=Нимб|Hands=Руки|Hands + Feet=Руки и ноги|Heart=Сердце|Hearts=Сердца|Heat Wave=Жара|Heavy=Тяжело|Helix=Спираль|Hero=Герой|Heroic=Геройски|Hex=Соты|Hidden=Скрыто|Hold=Держать|Hologram=Голограмма|Holy Sword=Святой меч|Hover Bike=Летающий байк|I Look At=На кого смотрю|Ice=Лёд|Ice Crown=Ледяная корона|Ice Dragon=Ледяной дракон|Ice Shards=Осколки льда|Ice Spikes=Ледяные шипы|In Winter=Зимой|Inflate=Раздуть|Ink=Чернила|Insane=Безумно|Jeep=Джип|Jellyfish=Медуза|Jerky=Рывками|Jump Smash=Удар в прыжке|Katana=Катана|Keyboard=Клавиатура|King=Король|Knight=Рыцарь|Kraken=Кракен|Kunai=Кунай|Lanterns=Фонарики|Laser Cage=Лазерная клетка|Laurel=Лавры|Lava=Лава|Left=Слева|Left Alt=Левый Alt|Levitation=Левитация|Light Lines=Линии света|Light Wall=Стена света|Lightest=Самый лёгкий|Lightning=Молния|Loaf Cat=Кот-батон|Lotus=Лотос|Low Hero=Низко, геройски|Luna Moth=Лунный мотылёк|Mage=Маг|Mage + Toy=Маг + игрушка|Magic=Магия|Magic Books=Книги магии|Magic Carpet=Ковёр-самолёт|Magic Circle=Магический круг|Magic Staff=Посох|Magma=Магма|Magma Dragon=Дракон магмы|March=Марш|Mars=Марс|Matrix=Матрица|Me=Я|Meadow Flowers=Полевые цветы|Mech=Мех|Mech Arms=Мех-руки|Mecha=Мех|Medium=Средне|Meteor=Метеор|Stone=Камень|Midnight=Полночь|Mini UFO=Мини-НЛО|Mix=Микс|Mixed=Микс|Monarch=Монарх|Monster Truck=Монстр-трак|Moon=Луна|Morpho=Морфо|Moth=Мотылёк|Mr Ananas=Мистер Ананас|Mushrooms=Грибы|Near You=Рядом с тобой|Nearest=Ближайший|Nebula=Туманность|Neon=Неон|Neon Night=Неоновая ночь|Neon Ring=Неоновое кольцо|Neon Seraph=Неоновый серафим|New=Новый|New Year=Новый год|Nickname=Ник|Night Katana=Ночная катана|Night Storm=Ночная гроза|Night Vision=Ночное зрение|Ninja=Ниндзя|No Leaves=Без листьев|Noir=Нуар|Ocean=Океан|Ocean World=Океан-планета|Odachi=Одати|Off=Выключено|Old Film=Старая плёнка|Old Man=Дед|Old Rocket=Старая ракета|On=Включено|One Color=Один цвет|Oni Katana=Катана они|Open=Открыто|Orbit=Орбита|Over Shoulder=Через плечо|Overhead=Из-за головы|Owl=Сова|Own Run=Свой бег|Palm=Ладонь|Panda=Панда|Parrot=Попугай|Party=Вечеринка|Patchwork=Лоскуты|Patrol=Патруль|Paw=Лапка|Paws=Лапки|Peacock=Павлин|Pearl=Жемчуг|Pelmen=Пельмень|Penguin=Пингвин|Peony=Пион|Petals=Лепестки|Phantom=Фантом|Phoenix=Феникс|Phoenix HD=Феникс HD|Phone=Телефон|Photo Film=Фотоплёнка|Pigeon Boss=Голубь-босс|Pillars=Столпы|Pirate=Пират|Pixels=Пиксели|Plasma=Плазма|Plasma Sword=Плазменный меч|Playing Cards=Игральные карты|Plunger=Вантуз|Poison=Яд|Polaroid=Полароид|Pollen=Пыльца|Pool Noodle=Аква-палка|Popstar=Поп-звезда|Portal=Портал|Portals=Порталы|Princess=Принцесса|Puddle=Лужа|Pulse=Пульс|Puppy=Щенок|Racer=Гонщик|Radar=Радар|Rain=Дождь|Random=Случайно|Raven=Ворон|Raven Feathers=Перья ворона|Raven HD=Ворон HD|Real=Реально|Real Blur=Настоящее размытие|Real Boots=Настоящие ботинки|Reaper=Жнец|Red Giant=Красный гигант|Retro=Ретро|Rhomb=Ромб|Ribbon=Лента|Right=Справа|Ring=Кольцо|Ring And Dot=Кольцо и точка|Ripple=Рябь|Road Sign=Дорожный знак|Robot=Робот|Rose=Роза|Rose Vines=Лозы роз|Royal=Королевский|Royal Blue=Королевский синий|Royal Cone=Королевский конус|Rubber Chicken=Резиновая курица|Rubber Ducks=Резиновые утки|Run=Бег|Rune=Руна|Runes=Руны|Sakura=Сакура|Sakura Katana=Катана сакуры|Sakura Moth=Мотылёк сакуры|Sakura Petals=Лепестки сакуры|Same=Так же|Same As Cursor=Как курсор|Samovar=Самовар|Sandstorm=Песчаная буря|Santa=Санта|Saturn=Сатурн|Scooter=Самокат|Scythe=Коса|Security Cam=Камера слежения|Selfie Stick=Селфи-палка|Separate=Раздельно|Seraph=Серафим|Serpents=Змеи|Shadow=Тень|Shadow Hands=Руки теней|Shark=Акула|Shatter=Разбить|Shattered=Разбитый|Shawarma=Шаурма|Shock Rings=Ударные кольца|Shockwave=Ударная волна|Shopping Cart=Тележка|Shovel=Лопата|Shuriken=Сюрикен|Side=Сбоку|Side Slide=Боком|Skeleton=Скелет|Slash=Разрез|Slide=Скольжение|Slide Left=Влево|Slide Right=Вправо|Slide Up=Вверх|Slime=Слизь|Slow Push=Медленный наезд|Smoke Ring=Кольцо дыма|Sneaky=Крадётся|Sneaky Toes=На цыпочках|Sniper=Снайпер|Snowfall=Снегопад|Snowflake=Снежинка|Snowflakes=Снежинки|Snowmen=Снеговики|Soda Bottles=Газировка|Sofa=Диван|Soft=Мягко|Solar Flare=Солнечная вспышка|Soul=Душа|Soul Reaper=Жнец душ|Space=Космос|Speedometer=Спидометр|Spiral=Спираль|Spirits=Духи|Splash=Брызги|Spotlight=Прожектор|Star Crown=Звёздная корона|Star Fall=Звездопад|Starburst=Взрыв звёзд|Stardust=Звёздная пыль|Stargazer=Звездочёт|Starlight=Свет звёзд|Starling Cloud=Стая скворцов|Steampunk=Стимпанк|Step Back=Шаг назад|Stick=Палка|Stick Man=Человек-палка|Still=На месте|Storm=Гроза|Storm World=Планета бурь|Straw Kasa=Соломенная каса|Strobe=Мигание|Strong=Сильно|Studio=Студия|Stylish=Стильно|Sun=Солнце|Sun Rays=Лучи солнца|Sunny Dust=Солнечная пыль|Sunset=Закат|Sunset Angel=Ангел заката|Superhero=Супергерой|Swagger=Вразвалку|Swallows=Ласточки|Swarm=Рой|Swirls=Завитки|Swords=Мечи|T Shape=Буква T|Tank=Танк|Target=Цель|Thermal=Тепловизор|Thorns=Шипы|Thunder Katana=Катана грома|Tiara=Тиара|To Camera=К камере|Toast=Тост|Together=Вместе|Toggle=Переключать|Torches=Факелы|Tornado=Торнадо|Total Mess=Полный бардак|Toy=Игрушка|Toy + Mage=Игрушка + маг|Tractor=Трактор|Trash Raccoon=Енот из мусорки|Triangle=Треугольник|Trident=Трезубец|Twin Turbines=Две турбины|Two Colors=Два цвета|Two Halves=Две половины|Two Hand Smash=Двумя руками|UFO=НЛО|Underwater=Под водой|Uppercut=Апперкот|VHS Tape=Кассета VHS|Vampire=Вампир|Vampire + Astronaut=Вампир + космонавт|Veil=Вуаль|Venom Dragon=Ядовитый дракон|Vines=Лозы|Violet=Фиолетовый|Void=Пустота|Void Dragon=Дракон пустоты|Vortex=Вихрь|Waist=Пояс|War Hammer=Боевой молот|Warm=Тепло|Watcher=Смотритель|Water=Вода|Web=Паутина|Werewolf=Оборотень|What I Look At=Куда смотрю|While Running=На бегу|White Dwarf=Белый карлик|Whole Map=Вся карта|Willow=Ива|Wind Blades=Клинки ветра|Windmill=Мельница|Wings=Крылья|Witch=Ведьма|Wooden Mallet=Деревянная киянка|X Cross=Крест X|Zen=Дзен|Zombie=Зомби|Zombie + Ninja=Зомби + ниндзя|Zoom=Зум|World=Мир|Move Here=Открыть здесь|Particles=Частицы|Duration=Сколько длится|Freeze Others=Заморозить других|Clear All=Стереть всё|Eyes=Глаза|Abyss=Бездна|Inferno=Пекло|Rainbow=Радуга|Chalk=Мел|Sides=По бокам|Crystals=Кристаллы|Snowman=Снеговик|Distance=Расстояние|Whale=Кит|Mantas=Скаты|Koi=Карпы кои|Goldfish=Золотые рыбки|Sharks=Акулы|Bubbles=Пузыри|Holy Light=Свет с неба|Dark=Тьма|Ocean=Океан|Heaven=Небеса|TV Head=Телевизор|Froggy=Лягух|Mushroom=Гриб|Deep Ocean=Глубина|Sakura Night=Ночь сакуры|Amber=Янтарь|Night=Ночь|White=Белая|Forest=Лес|Cherry=Вишня|Cream=Сливки|Intro Scream=Крик в заставке|Water Light=Блики воды|Sit On Me=Садятся на меня|Pink=Розовые|Paper=Бумажный|Round Red=Круглый красный|Colorful=Разноцветные|CS Hitbox=Хитбоксы CS|Zone Colors=Цвет по зонам|Share with a friend=Поделиться с другом|Paste a friend's code here=Вставь сюда код друга|Share=Поделиться|Load=Загрузить|Making a code...=Делаю код...|Loading...=Загружаю...|No config with this code=Нет конфига с таким кодом|Copy the code and send it to a friend=Скопируй код и отправь другу|No internet: a long code is copied=Нет сети: скопирован длинный код|Copy=Копировать|Fake Name=Новый ник|Any nickname=Любое слово|Hide Player List=Скрыть список игроков|Hide Other Names=Скрыть чужие ники|Match Run Speed=Темп под бег|Body Lean=Наклон тела|Lights=Огни|Warm Gold=Тёплое золото|Ice Blue=Ледяные|Red And Gold=Красный с золотом|Presents=Подарки|Put It Here=Поставить сюда|Bulb Size=Размер лампочек|Sparkler=Бенгальский огонь|Candy Cane=Леденец|Hot Cocoa=Какао|Lantern=Фонарь|Left Hand=Левая рука|Reindeer=Олени|Shake It=Потрясти|Ice Size=Размер льда|Track Time=Сколько видны следы|Spray=Ледяная крошка|Rapid Fire=Очередь|Top=Сверху|Bottom=Снизу|Left Corner=Левый угол|Right Corner=Правый угол|Fireworks At Midnight=Салют в полночь|Show The Party=Показать праздник|Difficulty=Сложность|Easy=Легко|Hard=Сложно|Butcher=Мясник|Field=Поле|Bombs=Бомбы|Numbers=Подсказка числом|Target Size=Размер мишени|Moving=Мишени двигаются|Walls=Стены|Copy Movement=Идти вместе с ним|Others See It=Видят другие|Rejoin=Перезайти|Another Server=Другой сервер|Small Server=Сервер, где мало людей|Rejoin If Connection Lost=Вернуться при обрыве связи|Load After Teleport=Включить скрипт после перехода|Come Back After=Вернуть через, сек|Game Interface=Интерфейс игры|Roblox Interface=Интерфейс Roblox|Mouse Cursor=Курсор мыши|Timer Minutes=Таймер, минут|Text Size=Размер текста|Weave=Уводит вбок|Taps Per Second=Нажатий в секунду|Steady Camera=Камера ровно|Body Turn=Плавный разворот тела|Soft Camera=Мягкая камера|Play Now=Показать сейчас|Seconds=Сколько секунд|Slow Finish=Замедлить конец|Movie=Как в кино|Front=Спереди|Side=Сбоку|Crane Shot=Сверху|Over Shoulder=За плечом|Cinema Bars=Чёрные полосы|Screen Button=Кнопка на экране|Length=Длина|Darkness=Темнота|Eyes=Глаза|Period=За какое время|Today=Сегодня|All Time=Всё время|Tone=Оттенок|Clean=Чистый|Moonlight=Лунный|Light Near You=Свет вокруг тебя|Light Range=Докуда светит|Beams=Лучи|Moths=Мотыльки|Flicker=Мерцание|Lamps At Once=Сколько ламп сразу|Set Or Remove Mark=Поставить или убрать метку|Mark Color=Цвет метки|Stay In Game=Не вылетать за бездействие|Slot 1=Место 1|Slot 2=Место 2|Slot 3=Место 3|Slot 4=Место 4|Slot 5=Место 5|Slot 6=Место 6|Slot 7=Место 7|Slot 8=Место 8|Phrase 1=Фраза 1|Phrase 2=Фраза 2|Phrase 3=Фраза 3|Phrase 4=Фраза 4|Phrase 5=Фраза 5|Phrase 6=Фраза 6|Smoothness=Плавность|Edges=Где|All Around=Со всех сторон|Top And Bottom=Сверху и снизу|Only Bottom=Только снизу|Blue Fire=Синий огонь|Place Here=Поставить здесь|Lightning Inside=Молнии внутри|Body Tint=Красить тело|Name Of What I See=Как это называется|Explosion=Взрыв|Thunder=Гром|Twister=Смерч|Flame Circle=Огненный круг|Meteor Orbit=Метеоры|Torch=Факел|Crystal Ball=Хрустальный шар|Flame Sword=Огненный меч|Inside=Что внутри|Winter=Зима|Splash Hit=Всплеск|Thunder Hit=Разряд|Pallets=Палеты|Windows=Окна|Generators=Генераторы|Exits=Выходы|Labels=Подписи|Open List=Открыть список|Everyone Else=Остальные|Keep Names=Как есть|Hide Names=Спрятать ники|Player 1, 2, 3=Игрок 1, 2, 3|Hints=Подсказки|Steps=Ноги|Glide=Скользят|Back Step=Шагают назад|Game Run=Как в игре|Spins=Обороты|Field Lines=Магнитные линии|Softness=Плавность|Soft Turn=Мягкий поворот|Soft Limbs=Мягкие руки и ноги|Camera Softness=Мягкость камеры|Living Camera=Живая камера|Turn Blur=Размытие на поворотах|Soft Distance=Мягкий дальний план|Soft Light=Мягкий свет|Body Weight=Вес тела|Camera Lag=Инерция камеры|Body Lean=Наклон тела|Look Around=Оглядывается|Jump Key=Клавиша прыжка|Show Jetpack=Показывать ранец|Pause Between=Пауза между кругами|Switch By Look=Менять цель взглядом]==]}) do
+	for k, str in pairs({m = [==[AFK Saver=Экономия в AFK|Afterimage=Шлейф-копии|Air Dust=Пыль в воздухе|Air Lines=Линии в воздухе|Aspect Ratio=Растяг экрана|Aura=Аура|Aurora=Северное сияние|Auto Focus=Автофокус|Auto Optimizer=Автооптимизация|Background FPS=FPS в свёрнутом окне|Ballerina=Балерина|Banana Peel=Банановая кожура|Birds=Птицы|Black Hole=Чёрная дыра|Body Trail=След от тела|Bonk Stick=Бонк-дубинка|Camera Look=Стиль камеры|Camera Motion=Живая камера|Cape=Плащ|Car=Машина|Cartoon Run=Мультяшный бег|China Hat=Китайская шляпа|Click Effects=Эффекты клика|Cold Breath=Пар изо рта|Color Filter=Цветофильтр|Comet=Комета|Configs=Конфиги|Constellations=Созвездия|Copycat=Повторюшка|Cosmic Show=Космическое шоу|Creepy Stare=Жуткий взгляд|Crosshair=Прицел|Cursor=Курсор|Cursor Trail=След курсора|Custom FPS=Свой FPS|Custom Model=Свой персонаж|DBD Movement=Бег как в DBD|Detail Cull=Убрать мелочи вдали|Distance Cull=Скрыть дальнее|Dyson Sphere=Сфера Дайсона|Effect Cull=Скрыть дальние эффекты|Element Hands=Стихия в руках|Emote Run=Бег с эмоцией|FOV=Угол обзора|FPS Boost=Буст FPS|FPS Doctor=FPS-доктор|Faint=Обморок|Fast Lighting=Лёгкий свет|Fireworks=Салют|Footsteps=Следы ног|Frame Sync=Ровные кадры|Funny Walk=Смешная походка|Galaxy=Галактика|Glow Orbs=Светящиеся шарики|God Rays=Лучи солнца|Graphics=Графика|Grass Field=Поле травы|Ground Fog=Туман у земли|HD Sky=HD-небо|Halo=Нимб|Health Pulse=Пульс здоровья|Hide Players=Скрыть игроков|Hit Effects=Эффекты удара|Hitbox=Хитбокс|Idle Cinema=Кино при простое|Jump Circles=Круги от прыжка|Keystrokes=Кнопки на экране|Kill Effects=Эффекты убийства|Landing Impact=Удар при падении|Lens Drops=Капли на экране|Lens Flare=Блики объектива|Light Meshes=Лёгкие модели|Light UI=Лёгкий интерфейс|Living Body=Живое тело|Living Path=Живая тропа|Living Wind=Живой ветер|Menu Key=Клавиша меню|Menu Style=Вид меню|Meteor Shower=Метеоритный дождь|Milky Way=Млечный Путь|Moon=Луна|Moonwalk=Лунная походка|Motion Blur=Размытие движения|Nebula=Туманность|No Blur=Без размытия|No Clouds=Без облаков|No Grass=Без травы|No Highlights=Без подсветки|No Lights=Без ламп|No PBR=Без PBR|No Particles=Без частиц|No Post Effects=Без фильтров игры|No Reflections=Без отражений|No Shadows=Без теней|No Textures=Без текстур|Orbit=Орбита|Physics Saver=Экономия физики|Planet=Планета|Player Glow=Свечение игрока|Player LOD=Игроки вдали проще|Potato Graphics=Графика-картошка|Power Up=Прокачка силы|Puddles=Лужи|Pulsar=Пульсар|Quasar=Квазар|Rainbow=Радуга|Real Clouds=Живые облака|Real Materials=Реальные материалы|Real Water=Реальная вода|Render Quality=Качество картинки|Run Circle=Круг при беге|Scenes=Готовые сцены|Self Chams=Подсветка себя|Simple Avatars=Простые аватары|Simple Water=Простая вода|Skinchanger=Смена скина|Sky Dive=Полёт в падении|Sky Fall=Падает с неба|Sky Shaders=Шейдеры неба|Skybox=Своё небо|Small Shadows=Мелкие тени|Smart Effects=Умные эффекты|Smart Quality=Умное качество|Snow=Снег|Soft Shadows=Мягкие тени|Solar Eclipse=Солнечное затмение|Sound Cull=Скрыть дальние звуки|Space Light=Свет от космоса|Spirit Pet=Питомец|Star Cluster=Звёздное скопление|Star Dust=Звёздная пыль|Star Merger=Слияние звёзд|Stats=Статистика|Sun=Солнце|Supernova=Сверхновая|TON 618=TON 618|Target=Цель|Tentacles=Щупальца|Text Ring=Кольцо из текста|Theme=Тема|Time Control=Время суток|UI Cull=Скрыть лишний интерфейс|Vampire Star=Звезда-вампир|Watermark=Надпись Eyevent|Weapons=Летающее оружие|Weather Moods=Погода|Wet World=Мокрый мир|Wind Trails=Следы ветра|Wings=Крылья|Wormhole=Кротовая нора|Zoom=Зум|Time Stop=Остановка времени|Air Paint=Рисование в воздухе|Shadow Clones=Двойники|Floating Rocks=Парящие камни|Sky Giant=Гигант в небе|Air Fish=Рыбы в воздухе|Sky Strike=Удар с неба|Butterflies=Бабочки|Sky Lanterns=Небесные фонарики|Streamer Mode=Режим стримера|Christmas Tree=Ёлка|Garland=Гирлянда на тебе|In Hand=В руке|Santa Sleigh=Сани Санты|Snowballs=Снежки|New Year Timer=До Нового года|Skill Check=Скилл-чеки|Bombs=Бомбы|Reaction=Реакция|Aim Trainer=Прицел|Memory=Память|Click Speed=Скорость клика|Server Tools=Серверы|Video Mode=Режим съёмки|Stopwatch=Секундомер|Notes=Заметки|Smooth Run=Плавный бег|Replay=Повтор|My Day=Мой день|Bright Night=Яркая ночь|Living Lamps=Живые лампы|Emote Wheel=Колесо эмоций|Quick Chat=Быстрые фразы|Compass=Компас|Screen Frame=Рамка экрана|Campfire=Костёр|Asteroid Belt=Пояс астероидов|Element Body=Тело стихии|Object Outline=Обводка предметов|Nicknames=Ники игроков|Smooth Picture=Плавная картинка]==], s = [==[3D Clothes=3D-одежда|3D Previews=3D-картинки|Accent=Главный цвет|Accessories=Аксессуары|Air=Воздух|Air Streams=Потоки воздуха|Alive=Живость|Amount=Количество|Angle=Угол|Any Green Floor=Любой зелёный пол|Area=Площадь|Attacks=Атаки|Avoid Walls=Обходить стены|Back To Right Shift=Вернуть Right Shift|Bend=Изгиб|Bend Under You=Гнётся под тобой|Best Lighting=Лучший свет|Blur=Размытие|Blur Near=Размытие вблизи|Blurred Near=Мутно вблизи|Body Light=Свет от тела|Breath=Дыхание|Breathe=Дышит|Breathing=Дыхание|Brightness=Яркость|Burst=Вспышка|By Itself=Само|Camera Shake=Тряска камеры|Camera Zoom=Приближение камеры|Car=Машина|Catalog Dance=Танец из каталога|Catch Any Emote=Ловить любую эмоцию|Center Dot=Точка в центре|Character=Персонаж|Charge Time=Время зарядки|Check This Game=Проверить эту игру|Click Pop=Отклик на клик|Click Sound=Звук клика|Click To Swing=Бить по клику|Clouds=Облака|Color=Цвет|Color 2=Цвет 2|Color Light=Цветной свет|Colors=Цвета|Companion=Спутник|Configs=Конфиги|Copy Jumps=Повторять прыжки|Copy Turns=Повторять повороты|Corners=Углы|Count=Количество|Count (0 = auto)=Количество (0 - само)|Counter=Счётчик|Cover Ground=Накрыть землю|Cracks=Трещины|Cursor=Курсор|Cycle=Цикл|Cycle Speed=Скорость смены|Damage Numbers=Цифры урона|Darkness=Темнота|Day Cycle=Смена дня|Debris=Обломки|Density=Густота|Depth of Field=Глубина резкости|Details=Детали|Direction=Направление|Distance=Расстояние|Double=Двойной|Drift=Дрейф|Drips=Капли|Drop One=Бросить одну|Dry Indoors=Сухо в домах|Dust=Пыль|Dust Glow=Свечение пыли|Echo=Эхо|Effects Glow=Свечение эффектов|Element=Стихия|Emote Props=Предметы в эмоциях|Engine Sound=Звук мотора|Eruptions=Извержения|Exhaust=Выхлоп|Eye Adaptation=Привыкание глаз|Eye Contact=Смотрит в глаза|FPS=FPS|Fade Colors=Перелив цвета|Falling Matter=Падающее вещество|Feet On Steps=Ноги на ступенях|Fill=Заливка|Filter=Фильтр|Find Emote=Найти эмоцию|Fireballs=Огненные шары|Fix Top 3=Исправить топ-3|Flame=Пламя|Flap=Взмах|Flash=Вспышка|Flat Clothes=Плоская одежда|Flow=Течение|Focus On=Фокус на|Fog Banks=Клубы тумана|Follow Me=За мной|Follow Mouse=За мышкой|Follow Sun=За солнцем|Formation=Построение|Freeze After=Замереть через|From=Откуда|Fur=Шерсть|Game Blur=Размытие игры|Game Depth of Field=Глубина резкости игры|Gap=Зазор|Gas Halo=Газовое кольцо|Glass=Стекло|Glow=Свечение|Grain=Зерно|Ground Dust=Пыль с земли|Ground Glow=Свет на земле|Grow On Speed=Растёт от скорости|Gusts=Порывы|HD Pixels=Чёткие пиксели|HUD In Menu Color=Панели в цвет меню|Hair Motion=Движение волос|Hand Trails=Следы от рук|Haze=Дымка|Head Dot=Точка на голове|Headlights=Фары|Heal Glow=Свет лечения|Health Bar=Полоса здоровья|Heat Glow=Жар|Height=Высота|Help Reach It=Помочь дотянуть|Hide After=Скрыть через|Hit Flash=Вспышка удара|Hold On Run=Держать на бегу|Hold Pose=Держать позу|Hole Color=Цвет дыры|Host Galaxy=Своя галактика|Hour=Час|Idle Sway=Покачивание|In Front=Спереди|Info=Инфо|Info Card=Карточка|Intensity=Сила|Intro=Заставка|Intro Sound=Звук заставки|Item=Предмет|Jerk Angle=Угол рывка|Jerk Speed=Скорость рывка|Jets=Струи|Joint Color=Цвет суставов|Jump Kick=Толчок прыжка|Keep FPS=Держать FPS|Keep Friends=Оставить друзей|Keep Players=Оставить игроков|Keep Sharp=Держать чёткость|Key=Клавиша|Keys Per Second=Нажатий в секунду|Kind=Тип|Lag=Отставание|Land On Floor=Падать на пол|Landing=Приземление|Language=Язык|Leaf Amount=Количество листьев|Lean=Наклон|Leaves=Листья|Left Element=Стихия левой руки|Legs=Ноги|Length=Длина|Level=Уровень|Life=Живость|Lifetime=Время жизни|Light=Свет|Light Beams=Лучи света|Light Effects=Световые эффекты|Light Spots=Пятна света|Light The Map=Освещать карту|Limit=Предел|Line Width=Толщина линий|Living Background=Живой фон|Living Light=Живой свет|Load last on start=Включать последний при запуске|Lock Size=Размер замка|Logo Entrance=Как прилетает аватарка|Look=Вид|Look Around=Осматриваться|Look Away=Смотреть в сторону|Look Smooth=Плавный взгляд|Low Meshes=Простые модели|Lumps=Комки|Mark=Метка|Material=Материал|Max=Максимум|Max Players=Максимум игроков|Memory=Память|Menu Color=Цвет меню|Menu Layout=Вид меню|Layout=Вид меню|Min Damage=Минимальный урон|Min Level=Минимальный уровень|Min Size=Минимальный размер|Min Speed=Минимальная скорость|Mirror Ball=Зеркальный шар|Mode=Режим|Model=Модель|Monitor=Монитор|Moon At Night=Луна ночью|Moons=Спутники|Motion=Движение|Motion Blur=Размытие движения|Mouse Clicks=Клики мыши|Move Spread=Разброс на ходу|Movement=Движение|Moving Moon=Луна движется|My Death=Моя смерть|NPCs=NPC|Names=Имена|Nature=Природа|Neon Color=Цвет неона|Next Key=Клавиша «дальше»|Next Player=Следующий игрок|Next Target=Следующая цель|Nick=Ник|No Accessories=Без аксессуаров|No Shadows=Без теней|Notifications=Уведомления|Nova Flashes=Вспышки новой|Object Glow=Свет предметов|On Death=При смерти|On Leave=При выходе|On Me=На мне|On Speed=От скорости|Only In Cold=Только на холоде|Only Standing=Только стоя|Opacity=Плотность|Open Emotes=Открыть эмоции|Open Menu=Открыть меню|Open Sky Only=Только под небом|Opening=Открытие|Other Players=Другие игроки|Outline=Обводка|Output=Вывод|Own Color=Свой цвет|Own Paint=Своя краска|Pace=Темп|Paint=Раскраска|Paint Sharper=Чётче краски|Palette=Палитра|Panels=Панели|Part Size=Размер деталей|Path=Путь|Pattern=Узор|Pause=Пауза|Performance=Производительность|Pet=Питомец|Phase=Фаза|Pieces=Куски|Ping=Пинг|Place=Место|Play From The Start=Сначала|Players=Игроки|Popups=Всплывашки|Pose=Поза|Position=Положение|Power=Сила|Power Hit=Мощный удар|Preset=Готовый набор|Preview Window=Окошко с персонажем|Prominences=Протуберанцы|Quality=Качество|Radius=Радиус|Rain Curtain=Стена дождя|Rain Drops=Капли дождя|Rainbow=Радуга|Random Ways=Разные пути|Range=Дальность|Ratio=Соотношение|Real Colors=Реальные цвета|Real Time=Реальное время|Reflections=Отражения|Repeat=Повторять|Rim=Кромка|Rings=Кольца|Rotate=Вращать|Run Legs=Ноги при беге|Running Light=Бегущий огонёк|Save In Menu=Экономить в меню|Scale=Размер меню|Scan Lines=Полосы экрана|Scene=Сцена|Screen Button=Кнопка на экране|Second Color=Второй цвет|See Through=Видно сквозь стены|Session=Время в игре|Shake=Тряска|Share Me=Показывать меня другим|Sharp Zone=Чёткая зона|Shift Lock=Shift Lock|Shine=Блеск|Shoot=Стрелять|Shooting Stars=Падающие звёзды|Shot=Выстрел|Shoulder=Плечо|Show=Показывать|Show Others=Видеть других|Show Closer Than=Показывать ближе чем|Show Me Now=Показать сейчас|Shuffle Every=Менять каждые|Simple Glass=Простое стекло|Size=Размер|Skid Marks=Следы шин|Skin=Оформление|Sky=Небо|Slip Power=Сила скольжения|Smoke=Дым|Smooth=Плавность|Snow=Снег|Soft Colors=Мягкие цвета|Soft Light=Мягкий свет|Soft Shadows=Мягкие тени|Sound=Звук|Sound Volume=Громкость|Sounds=Звуки|Source=Источник|Sparkle=Блёстки|Sparks=Искры|Speed=Скорость|Speed Feel=Чувство скорости|Speed Zoom=Зум от скорости|Spin=Вращение|Squash=Сплющивание|Star=Звезда|Star Size=Размер звёзд|Stars=Звёзды|Start Below=Начать ниже|Steady FPS=Ровный FPS|Step Bob=Качка шага|Step Ripples=Круги от шагов|Stone=Камень|Stop Emote=Остановить эмоцию|Stop Key=Клавиша «стоп»|Streak=Полоса|Strength=Сила|Strike=Удар|Style=Стиль|Sun Side=Сторона солнца|Suspension=Подвеска|Sway=Качание|Sway Speed=Скорость качания|Swing=Замах|Tag=Значок над головой|Target FPS=Нужный FPS|Targets=Сколько целей|Team Colors=Цвета команд|Tell The Rate=Показать частоту|Tempo=Темп|Text=Текст|Text Outlines=Обводка текста|Thickness=Толщина|Through Walls=Сквозь стены|Tiles=Плитки|Tilt=Наклон|Tilt Head=Наклон головы|Time=Время|Top Color=Цвет верха|Top Speed=Макс. скорость|Torn Star=Разорванная звезда|Trail=След|Trail Glow=Свет следа|Trail Length=Длина следа|Trails=Следы|Transparency=Прозрачность|Tricks=Трюки|Turn everything off=Выключить всё|Turns Per Second=Оборотов в секунду|Type=Тип|Underglow=Подсветка дна|Unlimited=Без предела|Unload script=Убрать скрипт|Videos=Видео|Wait=Ждать|Walk=Ходьба|Wave=Волна|Waves=Волны|Weapon=Оружие|Weather=Погода|Weight=Вес|Wetness=Влажность|What blurs my screen?=Что мылит экран?|Wheel Size=Размер колёс|Where=Где|Who=Кто|Wide View=Широкий вид|Width=Ширина|Wind=Ветер|Wind Lines=Линии ветра|Window Key=Клавиша окна|Wood=Дерево|Words=Слова|Your FPS=Твой FPS10 Seconds=10 секунд|100 Hz=100 Гц|120 Hz=120 Гц|144 Hz=144 Гц|165 Hz=165 Гц|180 Hz=180 Гц|240 Hz=240 Гц|30 Hz=30 Гц|45 Hz=45 Гц|60 Hz=60 Гц|75 Hz=75 Гц|90 Hz=90 Гц|All In Turn=Все по очереди|Always=Всегда|Always Flap=Машут всегда|Anamorphic=Кино-блик|Angel=Ангел|Angel HD=Ангел HD|Archangel=Архангел|Arms Back=Руки назад|Around=Вокруг|Arrow=Стрелка|Arrows=Стрелки|Ash=Пепел|Astronaut=Космонавт|At Night=Ночью|Atom=Атом|Aurora=Сияние|Auto=Само|Autumn=Осень|Autumn Leaves=Осенние листья|Avatar=Аватар|Axolotl=Аксолотль|Baby Dragon=Дракончик|Baguette=Багет|Balanced=Средне|Balloons=Шарики|Banana=Банан|Bare Feet=Босиком|Barred=С перемычкой|Baseball Bat=Бита|Bat=Летучая мышь|Bathtub=Ванна|Battle Axe=Боевой топор|Bee=Пчела|Behind=Сзади|Behind The Back=Из-за спины|Behind You=За тобой|Big Ape=Большая обезьяна|Black Hole=Чёрная дыра|Blades=Лезвия|Blaster=Бластер|Blizzard=Метель|Blood=Кровь|Blood Moon=Кровавая луна|Blood Raven=Кровавый ворон|Blossom=Цветение|Blue=Синий|Blue Giant=Голубой гигант|Boba=Боба-чай|Bolt=Молния|Bone Spine=Костяной хребет|Bones=Кости|Boots=Ботинки|Boss Pigeon=Голубь-босс|Both=Оба|Both Hands=Обе руки|Brackets=Скобки|Bright=Ярко|Bubble=Пузырь|Bubbles=Пузыри|Bubbly=Пузыристый|Bumper Car=Машинка из парка|Bundle ID=ID набора|Bunny=Кролик|Bunny Hop=Прыжки кролика|Butterflies=Бабочки|Butterfly=Бабочка|Cactus=Кактус|Calm=Спокойно|Candle Rite=Обряд свечей|Candy=Конфета|Captain=Капитан|Carbon=Карбон|Cards=Карточки|Cartoon=Мультик|Cash=Деньги|Cat=Кот|Catwalk=Подиум|Chains=Цепи|Chainsaw=Бензопила|Chaotic=Хаос|Chess=Шахматы|Chevron=Галочка|Chromatic=Радужный|Circle=Круг|City World=Город-планета|Classic=Классика|Claw=Коготь|Clear=Ясно|Clock=Часы|Clockwork=Механизм|Coins=Монеты|Cold Air=Холодный воздух|Cold Cinema=Холодное кино|Columns=Колонки|Comet=Комета|Comic=Комикс|Compass=Компас|Cone Boss=Босс-конус|Confetti=Конфетти|Confident=Уверенно|Constellation=Созвездие|Coral=Коралл|Cosmic=Космос|Cowboy=Ковбой|Crab=Краб|Crack=Трещина|Crackle=Треск|Crane=Журавль|Crimson=Багровый|Cross=Крест|Crown=Корона|Crystal=Кристалл|Crystal Cone=Кристальный конус|Crystal Shards=Осколки кристалла|Crystals=Кристаллы|Cucumber=Огурец|Cursed Flame=Проклятое пламя|Cyber=Кибер|Cyber Katana=Кибер-катана|DNA=ДНК|Dagger=Кинжал|Dandelion=Одуванчик|Dark Rift=Тёмный разлом|Demon=Демон|Desert World=Пустыня|Diamond=Алмаз|Diamonds=Алмазы|Digital=Цифровой|Divine=Божественный|Dome=Купол|Donuts=Пончики|Dot=Точка|Dragon=Дракон|Dragon Cannon=Пушка дракона|Dragon HD=Дракон HD|Dragonfly=Стрекоза|Dreamy=Как во сне|Drift Coupe=Дрифт-купе|Drifting=Плывёт|Drill=Дрель|Drizzle=Морось|Drone=Дрон|Droplet=Капля|Drunk=Пьяный|Duck=Утка|Dust Away=Рассыпаться|Eagle=Орёл|Earth=Земля|Economy=Экономно|Electric=Ток|Embers=Угольки|Emerald=Изумруд|Emperor=Император|Energy Ribbons=Ленты энергии|Equalizer=Эквалайзер|Eye=Глаз|Fairy=Фея|Fallen=Падший|Fan=Веер|Fast=Быстро|Feathers=Перья|Fedora=Федора|Feet=Ноги|Fire=Огонь|Firebird=Жар-птица|Fireflies=Светлячки|Firefly=Светлячок|Firework=Салют|Flat=Плоско|Float=Парит|Flower=Цветок|Flower Crown=Венок|Flowers=Цветы|Foam Hammer=Поролоновый молот|Fog=Туман|Fogged Glass=Запотевшее стекло|Folded=Сложены|ForceField=Силовое поле|Forest=Лес|Four Dots=Четыре точки|Four Parts=Четыре части|Fox Spirit=Дух лисы|Free=Свободно|Freeze=Заморозка|Frog=Лягушка|From Above=Сверху|From Below=Снизу|From The Left=Слева|Frost=Иней|Frozen=Лёд|Frozen Spear=Ледяное копьё|Frying Pan=Сковородка|Full=Полный|Full Turn=Полный оборот|Galaxy=Галактика|Game Sky=Небо игры|Gargoyle=Горгулья|Gas Giant=Газовый гигант|Gem=Самоцвет|Geometry=Геометрия|Ghost=Призрак|Ghosts=Призраки|Giant Fish=Огромная рыба|Giant Lollipop=Огромный леденец|Glitch=Глитч|Glitch Cubes=Глитч-кубы|Gold=Золото|Golden Dragon=Золотой дракон|Golden Hour=Золотой час|Golden Wyrm=Золотой змей|Golem=Голем|Golf Club=Клюшка|Gradient=Градиент|Grand Design=Большая спираль|Grasping Hands=Хватающие руки|Grass=Трава|Gravestone=Надгробие|Greatsword=Двуручный меч|Green Leaves=Зелёные листья|Guard=Охрана|Guitar=Гитара|Gulls=Чайки|Hail=Град|Halberd=Алебарда|Halo=Нимб|Hands=Руки|Hands + Feet=Руки и ноги|Heart=Сердце|Hearts=Сердца|Heat Wave=Жара|Heavy=Тяжело|Helix=Спираль|Hero=Герой|Heroic=Геройски|Hex=Соты|Hidden=Скрыто|Hold=Держать|Hologram=Голограмма|Holy Sword=Святой меч|Hover Bike=Летающий байк|I Look At=На кого смотрю|Ice=Лёд|Ice Crown=Ледяная корона|Ice Dragon=Ледяной дракон|Ice Shards=Осколки льда|Ice Spikes=Ледяные шипы|In Winter=Зимой|Inflate=Раздуть|Ink=Чернила|Insane=Безумно|Jeep=Джип|Jellyfish=Медуза|Jerky=Рывками|Jump Smash=Удар в прыжке|Katana=Катана|Keyboard=Клавиатура|King=Король|Knight=Рыцарь|Kraken=Кракен|Kunai=Кунай|Lanterns=Фонарики|Laser Cage=Лазерная клетка|Laurel=Лавры|Lava=Лава|Left=Слева|Left Alt=Левый Alt|Levitation=Левитация|Light Lines=Линии света|Light Wall=Стена света|Lightest=Самый лёгкий|Lightning=Молния|Loaf Cat=Кот-батон|Lotus=Лотос|Low Hero=Низко, геройски|Luna Moth=Лунный мотылёк|Mage=Маг|Mage + Toy=Маг + игрушка|Magic=Магия|Magic Books=Книги магии|Magic Carpet=Ковёр-самолёт|Magic Circle=Магический круг|Magic Staff=Посох|Magma=Магма|Magma Dragon=Дракон магмы|March=Марш|Mars=Марс|Matrix=Матрица|Me=Я|Meadow Flowers=Полевые цветы|Mech=Мех|Mech Arms=Мех-руки|Mecha=Мех|Medium=Средне|Meteor=Метеор|Stone=Камень|Midnight=Полночь|Mini UFO=Мини-НЛО|Mix=Микс|Mixed=Микс|Monarch=Монарх|Monster Truck=Монстр-трак|Moon=Луна|Morpho=Морфо|Moth=Мотылёк|Mr Ananas=Мистер Ананас|Mushrooms=Грибы|Near You=Рядом с тобой|Nearest=Ближайший|Nebula=Туманность|Neon=Неон|Neon Night=Неоновая ночь|Neon Ring=Неоновое кольцо|Neon Seraph=Неоновый серафим|New=Новый|New Year=Новый год|Nickname=Ник|Night Katana=Ночная катана|Night Storm=Ночная гроза|Night Vision=Ночное зрение|Ninja=Ниндзя|No Leaves=Без листьев|Noir=Нуар|Ocean=Океан|Ocean World=Океан-планета|Odachi=Одати|Off=Выключено|Old Film=Старая плёнка|Old Man=Дед|Old Rocket=Старая ракета|On=Включено|One Color=Один цвет|Oni Katana=Катана они|Open=Открыто|Orbit=Орбита|Over Shoulder=Через плечо|Overhead=Из-за головы|Owl=Сова|Own Run=Свой бег|Palm=Ладонь|Panda=Панда|Parrot=Попугай|Party=Вечеринка|Patchwork=Лоскуты|Patrol=Патруль|Paw=Лапка|Paws=Лапки|Peacock=Павлин|Pearl=Жемчуг|Pelmen=Пельмень|Penguin=Пингвин|Peony=Пион|Petals=Лепестки|Phantom=Фантом|Phoenix=Феникс|Phoenix HD=Феникс HD|Phone=Телефон|Photo Film=Фотоплёнка|Pigeon Boss=Голубь-босс|Pillars=Столпы|Pirate=Пират|Pixels=Пиксели|Plasma=Плазма|Plasma Sword=Плазменный меч|Playing Cards=Игральные карты|Plunger=Вантуз|Poison=Яд|Polaroid=Полароид|Pollen=Пыльца|Pool Noodle=Аква-палка|Popstar=Поп-звезда|Portal=Портал|Portals=Порталы|Princess=Принцесса|Puddle=Лужа|Pulse=Пульс|Puppy=Щенок|Racer=Гонщик|Radar=Радар|Rain=Дождь|Random=Случайно|Raven=Ворон|Raven Feathers=Перья ворона|Raven HD=Ворон HD|Real=Реально|Real Blur=Настоящее размытие|Real Boots=Настоящие ботинки|Reaper=Жнец|Red Giant=Красный гигант|Retro=Ретро|Rhomb=Ромб|Ribbon=Лента|Right=Справа|Ring=Кольцо|Ring And Dot=Кольцо и точка|Ripple=Рябь|Road Sign=Дорожный знак|Robot=Робот|Rose=Роза|Rose Vines=Лозы роз|Royal=Королевский|Royal Blue=Королевский синий|Royal Cone=Королевский конус|Rubber Chicken=Резиновая курица|Rubber Ducks=Резиновые утки|Run=Бег|Rune=Руна|Runes=Руны|Sakura=Сакура|Sakura Katana=Катана сакуры|Sakura Moth=Мотылёк сакуры|Sakura Petals=Лепестки сакуры|Same=Так же|Same As Cursor=Как курсор|Samovar=Самовар|Sandstorm=Песчаная буря|Santa=Санта|Saturn=Сатурн|Scooter=Самокат|Scythe=Коса|Security Cam=Камера слежения|Selfie Stick=Селфи-палка|Separate=Раздельно|Seraph=Серафим|Serpents=Змеи|Shadow=Тень|Shadow Hands=Руки теней|Shark=Акула|Shatter=Разбить|Shattered=Разбитый|Shawarma=Шаурма|Shock Rings=Ударные кольца|Shockwave=Ударная волна|Shopping Cart=Тележка|Shovel=Лопата|Shuriken=Сюрикен|Side=Сбоку|Side Slide=Боком|Skeleton=Скелет|Slash=Разрез|Slide=Скольжение|Slide Left=Влево|Slide Right=Вправо|Slide Up=Вверх|Slime=Слизь|Slow Push=Медленный наезд|Smoke Ring=Кольцо дыма|Sneaky=Крадётся|Sneaky Toes=На цыпочках|Sniper=Снайпер|Snowfall=Снегопад|Snowflake=Снежинка|Snowflakes=Снежинки|Snowmen=Снеговики|Soda Bottles=Газировка|Sofa=Диван|Soft=Мягко|Solar Flare=Солнечная вспышка|Soul=Душа|Soul Reaper=Жнец душ|Space=Космос|Speedometer=Спидометр|Spiral=Спираль|Spirits=Духи|Splash=Брызги|Spotlight=Прожектор|Star Crown=Звёздная корона|Star Fall=Звездопад|Starburst=Взрыв звёзд|Stardust=Звёздная пыль|Stargazer=Звездочёт|Starlight=Свет звёзд|Starling Cloud=Стая скворцов|Steampunk=Стимпанк|Step Back=Шаг назад|Stick=Палка|Stick Man=Человек-палка|Still=На месте|Storm=Гроза|Storm World=Планета бурь|Straw Kasa=Соломенная каса|Strobe=Мигание|Strong=Сильно|Studio=Студия|Stylish=Стильно|Sun=Солнце|Sun Rays=Лучи солнца|Sunny Dust=Солнечная пыль|Sunset=Закат|Sunset Angel=Ангел заката|Superhero=Супергерой|Swagger=Вразвалку|Swallows=Ласточки|Swarm=Рой|Swirls=Завитки|Swords=Мечи|T Shape=Буква T|Tank=Танк|Target=Цель|Thermal=Тепловизор|Thorns=Шипы|Thunder Katana=Катана грома|Tiara=Тиара|To Camera=К камере|Toast=Тост|Together=Вместе|Toggle=Переключать|Torches=Факелы|Tornado=Торнадо|Total Mess=Полный бардак|Toy=Игрушка|Toy + Mage=Игрушка + маг|Tractor=Трактор|Trash Raccoon=Енот из мусорки|Triangle=Треугольник|Trident=Трезубец|Twin Turbines=Две турбины|Two Colors=Два цвета|Two Halves=Две половины|Two Hand Smash=Двумя руками|UFO=НЛО|Underwater=Под водой|Uppercut=Апперкот|VHS Tape=Кассета VHS|Vampire=Вампир|Vampire + Astronaut=Вампир + космонавт|Veil=Вуаль|Venom Dragon=Ядовитый дракон|Vines=Лозы|Violet=Фиолетовый|Void=Пустота|Void Dragon=Дракон пустоты|Vortex=Вихрь|Waist=Пояс|War Hammer=Боевой молот|Warm=Тепло|Watcher=Смотритель|Water=Вода|Web=Паутина|Werewolf=Оборотень|What I Look At=Куда смотрю|While Running=На бегу|White Dwarf=Белый карлик|Whole Map=Вся карта|Willow=Ива|Wind Blades=Клинки ветра|Windmill=Мельница|Wings=Крылья|Witch=Ведьма|Wooden Mallet=Деревянная киянка|X Cross=Крест X|Zen=Дзен|Zombie=Зомби|Zombie + Ninja=Зомби + ниндзя|Zoom=Зум|World=Мир|Move Here=Открыть здесь|Particles=Частицы|Duration=Сколько длится|Freeze Others=Заморозить других|Clear All=Стереть всё|Eyes=Глаза|Abyss=Бездна|Inferno=Пекло|Rainbow=Радуга|Chalk=Мел|Sides=По бокам|Crystals=Кристаллы|Snowman=Снеговик|Distance=Расстояние|Whale=Кит|Mantas=Скаты|Koi=Карпы кои|Goldfish=Золотые рыбки|Sharks=Акулы|Bubbles=Пузыри|Holy Light=Свет с неба|Dark=Тьма|Ocean=Океан|Heaven=Небеса|TV Head=Телевизор|Froggy=Лягух|Mushroom=Гриб|Deep Ocean=Глубина|Sakura Night=Ночь сакуры|Amber=Янтарь|Night=Ночь|White=Белая|Forest=Лес|Cherry=Вишня|Cream=Сливки|Intro Scream=Крик в заставке|Water Light=Блики воды|Sit On Me=Садятся на меня|Pink=Розовые|Paper=Бумажный|Round Red=Круглый красный|Colorful=Разноцветные|CS Hitbox=Хитбоксы CS|Zone Colors=Цвет по зонам|Share with a friend=Поделиться с другом|Paste a friend's code here=Вставь сюда код друга|Share=Поделиться|Load=Загрузить|Making a code...=Делаю код...|Loading...=Загружаю...|No config with this code=Нет конфига с таким кодом|Copy the code and send it to a friend=Скопируй код и отправь другу|No internet: a long code is copied=Нет сети: скопирован длинный код|Copy=Копировать|Fake Name=Новый ник|Any nickname=Любое слово|Hide Player List=Скрыть список игроков|Hide Other Names=Скрыть чужие ники|Match Run Speed=Темп под бег|Body Lean=Наклон тела|Lights=Огни|Warm Gold=Тёплое золото|Ice Blue=Ледяные|Red And Gold=Красный с золотом|Presents=Подарки|Put It Here=Поставить сюда|Bulb Size=Размер лампочек|Sparkler=Бенгальский огонь|Candy Cane=Леденец|Hot Cocoa=Какао|Lantern=Фонарь|Left Hand=Левая рука|Reindeer=Олени|Shake It=Потрясти|Ice Size=Размер льда|Track Time=Сколько видны следы|Spray=Ледяная крошка|Rapid Fire=Очередь|Top=Сверху|Bottom=Снизу|Left Corner=Левый угол|Right Corner=Правый угол|Fireworks At Midnight=Салют в полночь|Show The Party=Показать праздник|Difficulty=Сложность|Easy=Легко|Hard=Сложно|Butcher=Мясник|Field=Поле|Bombs=Бомбы|Numbers=Подсказка числом|Target Size=Размер мишени|Moving=Мишени двигаются|Walls=Стены|Copy Movement=Идти вместе с ним|Others See It=Видят другие|Rejoin=Перезайти|Another Server=Другой сервер|Small Server=Сервер, где мало людей|Rejoin If Connection Lost=Вернуться при обрыве связи|Load After Teleport=Включить скрипт после перехода|Come Back After=Вернуть через, сек|Game Interface=Интерфейс игры|Roblox Interface=Интерфейс Roblox|Mouse Cursor=Курсор мыши|Timer Minutes=Таймер, минут|Text Size=Размер текста|Weave=Уводит вбок|Taps Per Second=Нажатий в секунду|Steady Camera=Камера ровно|Body Turn=Плавный разворот тела|Soft Camera=Мягкая камера|Play Now=Показать сейчас|Seconds=Сколько секунд|Slow Finish=Замедлить конец|Movie=Как в кино|Front=Спереди|Side=Сбоку|Crane Shot=Сверху|Over Shoulder=За плечом|Cinema Bars=Чёрные полосы|Screen Button=Кнопка на экране|Length=Длина|Darkness=Темнота|Eyes=Глаза|Period=За какое время|Today=Сегодня|All Time=Всё время|Tone=Оттенок|Clean=Чистый|Moonlight=Лунный|Light Near You=Свет вокруг тебя|Light Range=Докуда светит|Beams=Лучи|Moths=Мотыльки|Flicker=Мерцание|Lamps At Once=Сколько ламп сразу|Set Or Remove Mark=Поставить или убрать метку|Mark Color=Цвет метки|Stay In Game=Не вылетать за бездействие|Slot 1=Место 1|Slot 2=Место 2|Slot 3=Место 3|Slot 4=Место 4|Slot 5=Место 5|Slot 6=Место 6|Slot 7=Место 7|Slot 8=Место 8|Phrase 1=Фраза 1|Phrase 2=Фраза 2|Phrase 3=Фраза 3|Phrase 4=Фраза 4|Phrase 5=Фраза 5|Phrase 6=Фраза 6|Smoothness=Плавность|Edges=Где|All Around=Со всех сторон|Top And Bottom=Сверху и снизу|Only Bottom=Только снизу|Blue Fire=Синий огонь|Place Here=Поставить здесь|Lightning Inside=Молнии внутри|Body Tint=Красить тело|Name Of What I See=Как это называется|Explosion=Взрыв|Thunder=Гром|Twister=Смерч|Flame Circle=Огненный круг|Meteor Orbit=Метеоры|Torch=Факел|Crystal Ball=Хрустальный шар|Flame Sword=Огненный меч|Inside=Что внутри|Winter=Зима|Splash Hit=Всплеск|Thunder Hit=Разряд|Pallets=Палеты|Windows=Окна|Generators=Генераторы|Exits=Выходы|Labels=Подписи|Open List=Открыть список|Everyone Else=Остальные|Keep Names=Как есть|Hide Names=Спрятать ники|Player 1, 2, 3=Игрок 1, 2, 3|Hints=Подсказки|Steps=Ноги|Glide=Скользят|Back Step=Шагают назад|Game Run=Как в игре|Spins=Обороты|Field Lines=Магнитные линии|Softness=Плавность|Soft Turn=Мягкий поворот|Soft Limbs=Мягкие руки и ноги|Camera Softness=Мягкость камеры|Living Camera=Живая камера|Turn Blur=Размытие на поворотах|Soft Distance=Мягкий дальний план|Soft Light=Мягкий свет|Body Weight=Вес тела|Camera Lag=Инерция камеры|Body Lean=Наклон тела|Look Around=Оглядывается|Jump Key=Клавиша прыжка|Show Jetpack=Показывать ранец|Pause Between=Пауза между кругами|Switch By Look=Менять цель взглядом|Twinkle=Мерцание|Chase=Бегут|Steady=Горят ровно]==]}) do
 		for q in str:gmatch("[^|\n]+") do
 			local a, b = q:match("^(.*)=(.-)$")
 			if a then
@@ -5952,7 +6198,7 @@ function AV.buildMenu()
 	}
 	-- новые функции этой версии: у них в меню значок NEW
 	local NEWS = {}
-	for _, n in ipairs({"Smooth Picture", "Smooth Run", "Nicknames", "Water Walk", "Screen Frame", "Campfire", "Tornado", "Asteroid Belt", "Element Body", "Object Outline", "Moonwalk", "Bright Night", "Living Lamps", "Emote Wheel", "Quick Chat", "Compass", "Smooth Run", "Replay", "My Day", "Server Tools", "Video Mode", "Stopwatch", "Notes", "Christmas Tree", "Garland", "In Hand", "Santa Sleigh", "Snowballs", "New Year Timer", "Skill Check", "Bombs", "Reaction", "Aim Trainer", "Memory", "Click Speed", "Streamer Mode", "Butterflies", "Sky Lanterns", "Bonk Stick", "Hit Effects", "Cursor", "Birds", "Jetpack", "Cosmic Show", "Target", "Kill Effects", "Car", "Menu Style", "Theme", "Aura", "Custom Model", "Sky Giant", "Air Fish", "Sky Strike", "Time Stop", "Air Paint", "Shadow Clones", "Floating Rocks"}) do
+	for _, n in ipairs({"Santa Sleigh", "Christmas Tree", "Garland", "Emote Wheel", "Smooth Picture", "Smooth Run", "Nicknames", "Screen Frame", "Campfire", "Asteroid Belt", "Element Body", "Object Outline", "Moonwalk", "Bright Night", "Living Lamps", "Emote Wheel", "Quick Chat", "Compass", "Smooth Run", "Replay", "My Day", "Server Tools", "Video Mode", "Stopwatch", "Notes", "Christmas Tree", "Garland", "In Hand", "Santa Sleigh", "Snowballs", "New Year Timer", "Skill Check", "Bombs", "Reaction", "Aim Trainer", "Memory", "Click Speed", "Streamer Mode", "Butterflies", "Sky Lanterns", "Bonk Stick", "Hit Effects", "Cursor", "Birds", "Cosmic Show", "Target", "Kill Effects", "Car", "Menu Style", "Theme", "Aura", "Custom Model", "Sky Giant", "Air Fish", "Sky Strike", "Time Stop", "Air Paint", "Shadow Clones", "Floating Rocks"}) do
 		NEWS[n] = true
 	end
 	-- ЦВЕТА МЕНЮ. Все детали берут цвет по роли, поэтому тему можно менять на ходу.
@@ -33657,6 +33903,7 @@ do
 			end
 			return CFrame.fromAxisAngle(ax.Unit, math.acos(math.clamp(d0:Dot(d), -1, 1))) * a
 		end
+		r.aim = aim
 		-- P[сустав] = CFrame в осях тела. На R15 ставится как есть, на R6 пересчитывается под прямые руки и ноги
 		function r.pose(P, mix)
 			if not r.r6 then
@@ -33677,21 +33924,25 @@ do
 			end
 			local root = P.root or CFrame.new()
 			local turn = root.Rotation * w
+			-- на R15 тело поворачивается вокруг таза, а на R6 сустав стоит в середине туловища: переносим точку вращения на таз,
+			-- иначе при каждом наклоне ноги уезжают из-под тела
+			local mid = V3(0, -1, 0) + root.Rotation * (V3(0, 0.2, 0) + w * V3(0, 0.8, 0))
 			local low, legs = -3, false
 			for i, s in ipairs(SIDES) do
 				if P["h" .. s] then
 					local leg = back * aim(P["h" .. s], P["k" .. s])
 					put("h" .. s, leg, mix)
-					local foot = turn * (V3(i == 1 and -0.5 or 0.5, -1, 0) + leg * V3(0, -2, 0))
+					local foot = mid + turn * (V3(i == 1 and -0.5 or 0.5, -1, 0) + leg * V3(0, -2, 0))
 					low, legs = legs and math.min(low, foot.Y) or foot.Y, true
 				end
 			end
 			if P.root or P.w then
-				local at = root.Position
+				local y = root.Position.Y
 				if legs then
 					-- прямые ноги не согнуть: опускаем тело ровно настолько, чтобы ступни не ушли под пол
-					at = V3(at.X, math.max(at.Y, -3 - low), at.Z)
+					y = math.max(y, -3 - low)
 				end
+				local at = V3(root.Position.X, y, root.Position.Z) + mid
 				put("root", CF(at) * turn, mix)
 			end
 		end
@@ -33895,7 +34146,233 @@ do
 			J("a" .. s, 10 * k * sin(a), 0, 0)
 		end
 	end
+	-- движение по позам: список {секунда, {сустав = {x, y, z}}}. Между позами всё перетекает мягко, замах и доводку добавляет пружина тела
+	local function keys(t, long, list, J)
+		t = t % long
+		local a, b = list[#list], list[1]
+		local t0, t1 = a[1] - long, b[1]
+		for i, q in ipairs(list) do
+			if t >= q[1] then
+				a, b = q, list[i % #list + 1]
+				t0, t1 = q[1], i < #list and b[1] or long + list[1][1]
+			end
+		end
+		local k = smooth((t - t0) / math.max(0.01, t1 - t0))
+		for name, p in pairs(a[2]) do
+			local q = b[2][name] or p
+			local m = (p[4] or q[4]) and V3(((q[4] or 0) - (p[4] or 0)) * k + (p[4] or 0), ((q[5] or 0) - (p[5] or 0)) * k + (p[5] or 0), ((q[6] or 0) - (p[6] or 0)) * k + (p[6] or 0)) or nil
+			J(name, p[1] + (q[1] - p[1]) * k, p[2] + (q[2] - p[2]) * k, p[3] + (q[3] - p[3]) * k, m)
+		end
+	end
+	local function snap(x, hard) -- синус, который быстрее проскакивает середину и задерживается на краях
+		return math.tanh and math.tanh(hard * x) / math.tanh(hard) or x
+	end
+	-- up - танцует только верх, на бегу ноги свои. hop - прыгает, иначе ступни сами держатся за пол
 	local OWN = {
+		{"Floss", "~", function(t, J)
+			local b = t * 8.2
+			local q = snap(sin(b), 1.7)
+			local lag = snap(sin(b - 0.5), 1.4)
+			J("root", 0, 0, 6 * q, V3(-0.24 * q, 0, 0))
+			J("w", -3, 5 * lag, -10 * q)
+			J("n", 3, -6 * lag, 5 * q)
+			-- обе руки прямые и летят в одну сторону: одна перед телом, другая за спиной
+			J("sl", 24 * q + 4, 0, -9 - 31 * q)
+			J("sr", -24 * q + 4, 0, 9 - 31 * q)
+			J("el", 9, 0, 0)
+			J("er", 9, 0, 0)
+			for i, n in ipairs({"l", "r"}) do
+				local on = math.max(0, (i == 1 and -1 or 1) * q)
+				J("h" .. n, 13 + 5 * on, 0, (i == 1 and -8 or 8) - 5 * q)
+				J("k" .. n, -24 - 8 * on, 0, 0)
+				J("a" .. n, 11, 0, -(i == 1 and -8 or 8))
+			end
+		end, up = true},
+		{"Griddy", "G", function(t, J, r6)
+			local c = t % 3.5
+			local show = smooth((c - 2.35) / 0.25) * (1 - smooth((c - 3.3) / 0.2)) -- очки из пальцев
+			local go = 1 - show
+			local b = c * 11.4
+			local swing = sin(b * 0.5)
+			J("root", 5 * show - 4 * go, 5 * sin(b * 0.5) * go, 0, V3(0, 0.05 * abs(sin(b)) * go, 0))
+			J("w", -7 * go + 9 * show, 8 * swing * go, 5 * sin(c * 9) * show)
+			J("n", 4 + 5 * abs(sin(b)) * go - 7 * show, 0, 7 * sin(c * 9) * show)
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				-- руки качаются вместе, потом кольцами к глазам
+				J("s" .. n, (6 + 46 * swing) * go + (r6 and 128 or 104) * show, 0, x * (12 * go + (r6 and -24 or 26) * show))
+				J("e" .. n, (26 + 16 * swing) * go + (r6 and 0 or 118) * show, 0, 0)
+				-- нога поднимается и пяткой бьёт вперёд
+				local u = (b / math.pi + (i - 1)) % 2
+				local lift = u < 1 and sin(u * math.pi) or 0
+				local kick = u < 1 and smooth((u - 0.35) / 0.35) * (1 - smooth((u - 0.8) / 0.2)) or 0
+				J("h" .. n, 10 + (34 * lift + 12 * kick) * go, 0, x * (4 + 7 * kick))
+				J("k" .. n, -18 - (58 * lift - 62 * kick) * go, 0, 0)
+				J("a" .. n, 8 + 24 * kick * go, 0, 0)
+			end
+		end},
+		{"L Dance", "L", function(t, J, r6)
+			local b = t * 9.4
+			local q = snap(sin(b * 0.5), 1.5)
+			local hop = abs(cos(b * 0.5))
+			J("root", 0, 9 * q, 9 * q, V3(0.2 * q, 0.16 * hop, 0))
+			J("w", 3, -8 * q, -15 * q)
+			J("n", 4, 0, 11 * q)
+			-- ладонь у лба, вторая рука в бок
+			-- у R6 рука не гнётся: поднимаем её прямо ко лбу
+			J("sr", r6 and 146 + 4 * hop or 24, 0, r6 and -34 or 104 + 5 * hop)
+			J("er", 0, 0, r6 and 0 or 136)
+			J("sl", -12, 0, -42 - 10 * hop)
+			J("el", 88, 0, 0)
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				local out = math.max(0, -x * q)
+				J("h" .. n, 12 + 20 * out, 0, x * (6 + 44 * out) - 9 * q)
+				J("k" .. n, -20 - 34 * out * hop, 0, 0)
+				J("a" .. n, 8 - 28 * out, 0, 0)
+			end
+		end, hop = true},
+		{"Dab", "D", function(t, J)
+			local R = {root = {0, -10, -4, 0.06, 0, 0}, w = {-13, -20, -8}, n = {-26, 38, 6}, sr = {84, 0, -30}, er = {96, 0, 0}, sl = {30, 0, -124}, el = {0, 0, 0}, hl = {16, 0, -9}, kl = {-26, 0, 0}, al = {10, 0, 6}, hr = {8, 0, 9}, kr = {-16, 0, 0}, ar = {8, 0, -6}}
+			local L_ = {root = {0, 10, 4, -0.06, 0, 0}, w = {-13, 20, 8}, n = {-26, -38, -6}, sl = {84, 0, 30}, el = {96, 0, 0}, sr = {30, 0, 124}, er = {0, 0, 0}, hr = {16, 0, 9}, kr = {-26, 0, 0}, ar = {10, 0, -6}, hl = {8, 0, -9}, kl = {-16, 0, 0}, al = {8, 0, 6}}
+			local A_ = {root = {0, 0, 0, 0, 0, 0}, w = {6, 0, 0}, n = {8, 0, 0}, sl = {26, 0, -16}, el = {52, 0, 0}, sr = {26, 0, 16}, er = {52, 0, 0}, hl = {10, 0, -6}, kl = {-18, 0, 0}, al = {8, 0, 5}, hr = {10, 0, 6}, kr = {-18, 0, 0}, ar = {8, 0, -5}}
+			keys(t, 3.4, {{0, A_}, {0.34, R}, {1.35, R}, {1.7, A_}, {2.04, L_}, {3.05, L_}}, J)
+		end, up = true},
+		{"Shimmy", "S", function(t, J)
+			local b = t * 17
+			local low = 0.5 + 0.5 * sin(t * 1.5)
+			J("root", 0, 0, 5 * sin(t * 3), V3(0.12 * sin(t * 3), 0, 0))
+			J("w", -20 * low + 5, 15 * sin(b), 0)
+			J("n", 15 * low, -10 * sin(b), 6 * sin(t * 3))
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				J("s" .. n, 16 + 15 * x * sin(b), 0, x * 30)
+				J("e" .. n, 74 + 10 * sin(b * 0.5 + i), 0, 0)
+				J("h" .. n, 24 + 6 * low, 0, x * 10 - 5 * sin(t * 3))
+				J("k" .. n, -40 - 12 * low, 0, 0)
+				J("a" .. n, 16 + 5 * low, 0, -x * 8)
+			end
+		end, up = true},
+		{"Pony Ride", "P", function(t, J)
+			-- скачет на воображаемом пони: сначала поводья, потом крутит лассо
+			local b = t * 10.6
+			local c = t % 6
+			local lasso = smooth((c - 3) / 0.35) * (1 - smooth((c - 5.7) / 0.3))
+			local side = snap(sin(b * 0.5), 2)
+			local hop = abs(sin(b))
+			J("root", -5, 0, 5 * side, V3(0.18 * side, 0.2 * hop, 0))
+			J("w", -7 + 6 * hop, 0, -6 * side)
+			J("n", 7 - 5 * hop, 0, 4 * side)
+			J("sl", 50 + 10 * hop, 0, 22 * (1 - lasso) + 4 * lasso)
+			J("el", 40 - 8 * hop, 0, 0)
+			J("sr", (50 + 10 * hop) * (1 - lasso) + (158 + 10 * sin(b)) * lasso, 0, -22 * (1 - lasso) + (14 + 14 * cos(b)) * lasso)
+			J("er", (40 - 8 * hop) * (1 - lasso) + (44 + 24 * sin(b + 1)) * lasso, 0, 0)
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				local up = math.max(0, x * side) * hop
+				J("h" .. n, 30 + 34 * up, 0, x * 15)
+				J("k" .. n, -46 - 40 * up, 0, 0)
+				J("a" .. n, 16 + 6 * up, 0, -x * 12)
+			end
+		end, hop = true},
+		{"Shuffle", "R", function(t, J)
+			-- бегущий человек: одна нога едет назад, вторая поднимается и ставится вперёд
+			local b = t * 2.5
+			J("root", -5, 0, 0, V3(0, 0, 0))
+			local bob = abs(sin(b * math.pi))
+			J("w", -7 + 5 * bob, 9 * sin(b * math.pi), 0)
+			J("n", 6 - 7 * bob, -6 * sin(b * math.pi), 0)
+			for i, n in ipairs({"l", "r"}) do
+				local u = (b * 0.5 + (i - 1) * 0.5) % 1
+				local x = i == 1 and -1 or 1
+				local h, k
+				if u < 0.5 then
+					local q = smooth(u * 2)
+					h, k = 30 - 54 * q, -14 - 6 * q
+				else
+					local q = (u - 0.5) * 2
+					h, k = -24 + 54 * smooth(q) + 34 * sin(q * math.pi), -20 - 62 * sin(q * math.pi) + 6 * q
+				end
+				J("h" .. n, h, 0, x * 4)
+				J("k" .. n, k, 0, 0)
+				J("a" .. n, -h * 0.55 - k * 0.55 - 6, 0, 0)
+				local w = sin((b * 0.5 + (i - 1) * 0.5) * TAU)
+				J("s" .. n, 22 - 38 * w, 0, x * 14)
+				J("e" .. n, 72 - 14 * w, 0, 0)
+			end
+		end},
+		{"Salute", "*", function(t, J, r6)
+			local I = {root = {0, 0, 0}, w = {4, 0, 0}, n = {5, 0, 0}, sr = {4, 0, 7}, er = {5, 0, 0}, sl = {-2, 0, -6}, el = {4, 0, 0}, hl = {0, 0, -2}, kl = {-2, 0, 0}, al = {2, 0, 0}, hr = {0, 0, 2}, kr = {-2, 0, 0}, ar = {2, 0, 0}}
+			local U = {root = {0, 0, 0}, w = {7, 0, 0}, n = {8, -4, 0}, sr = r6 and {138, 0, -22} or {30, 0, 92}, er = {0, 0, r6 and 0 or 140}, sl = {-3, 0, -5}, el = {3, 0, 0}, hl = {0, 0, -1}, kl = {-1, 0, 0}, al = {1, 0, 0}, hr = {0, 0, 1}, kr = {-1, 0, 0}, ar = {1, 0, 0}}
+			keys(t, 4.2, {{0, I}, {0.32, U}, {2.7, U}, {2.95, I}}, J)
+		end, up = true},
+		{"Bow", "n", function(t, J)
+			local I = {root = {0, 0, 0}, w = {3, 0, 0}, n = {3, 0, 0}, sr = {6, 0, 9}, er = {12, 0, 0}, sl = {6, 0, -9}, el = {12, 0, 0}, hl = {2, 0, -4}, kl = {-5, 0, 0}, al = {3, 0, 3}, hr = {2, 0, 4}, kr = {-5, 0, 0}, ar = {3, 0, -3}}
+			local O = {root = {0, 0, 0}, w = {6, -14, 0}, n = {5, 6, 0}, sr = {24, 0, 92}, er = {8, 0, 0}, sl = {10, 0, -9}, el = {30, 0, 0}, hl = {6, 0, -6}, kl = {-10, 0, 0}, al = {5, 0, 4}, hr = {-6, 0, 7}, kr = {-4, 0, 0}, ar = {8, 0, -5}}
+			local D = {root = {-8, 0, 0}, w = {-54, -8, 0}, n = {-16, 0, 0}, sr = {44, 0, -46}, er = {72, 0, 0}, sl = {-34, 0, -22}, el = {42, 0, 0}, hl = {30, 0, -7}, kl = {-34, 0, 0}, al = {10, 0, 5}, hr = {-2, 0, 7}, kr = {-6, 0, 0}, ar = {8, 0, -5}}
+			keys(t, 4.6, {{0, I}, {0.55, O}, {1.15, D}, {2.35, D}, {3.05, I}}, J)
+		end},
+		{"Hero Flex", "F", function(t, J, r6)
+			local p = 1.5 * sin(t * 13)
+			local A_ = {root = {0, 14, 0}, w = {7, -8, 0}, n = {4, -22, 0}, sl = {6, 0, r6 and -138 or -96}, el = {0, 0, r6 and 0 or -112}, sr = {6, 0, r6 and 138 or 96}, er = {0, 0, r6 and 0 or 112}, hl = {14, 0, -9}, kl = {-22, 0, 0}, al = {8, 0, 6}, hr = {-4, 0, 10}, kr = {-6, 0, 0}, ar = {8, 0, -6}}
+			local B_ = {root = {0, -26, 0}, w = {-17, 12, 0}, n = {12, 20, 0}, sl = {44, 0, 14}, el = {74, 0, 0}, sr = {44, 0, -14}, er = {74, 0, 0}, hl = {24, 0, -10}, kl = {-38, 0, 0}, al = {14, 0, 6}, hr = {10, 0, 12}, kr = {-26, 0, 0}, ar = {14, 0, -8}}
+			local C_ = {root = {0, 30, 0}, w = {5, 10, -7}, n = {6, -34, 5}, sl = {14, 0, -138}, el = {0, 0, -78}, sr = {30, 0, 30}, er = {92, 0, 0}, hl = {4, 0, -7}, kl = {-8, 0, 0}, al = {4, 0, 5}, hr = {24, 0, 10}, kr = {-42, 0, 0}, ar = {-6, 0, -6}}
+			keys(t, 6, {{0, A_}, {1.55, A_}, {2, B_}, {3.55, B_}, {4, C_}, {5.55, C_}}, function(n, x, y, z, m)
+				local e = n == "el" or n == "er" or n == "w"
+				J(n, x + (e and p or 0), y, z, m)
+			end)
+		end, up = true},
+		{"Big Wave", "w", function(t, J)
+			local q = sin(t * 9)
+			J("root", 0, 0, 3 * sin(t * 2.2), V3(0.05 * sin(t * 2.2), 0, 0))
+			J("w", 3, 0, -6 + 3 * q * 0.4)
+			J("n", 5, 0, 7 + 2 * sin(t * 2.2))
+			J("sr", 16, 0, 142 + 7 * q)
+			J("er", 0, 0, 14 + 34 * q)
+			J("sl", 5 + 3 * sin(t * 2.2), 0, -11)
+			J("el", 16, 0, 0)
+			J("hl", 2, 0, -5)
+			J("kl", -5, 0, 0)
+			J("al", 3, 0, 4)
+			J("hr", 2, 0, 5)
+			J("kr", -5, 0, 0)
+			J("ar", 3, 0, -4)
+		end, up = true},
+		{"Clap", "x", function(t, J)
+			local b = t * 9.6
+			local hit = 0.5 + 0.5 * cos(b)
+			local soft = hit ^ 0.7
+			J("root", 0, 0, 3 * sin(b / 4), V3(0.06 * sin(b / 4), 0, 0))
+			J("w", -4 - 4 * soft, 0, -4 * sin(b / 4))
+			J("n", 5 + 5 * soft, 0, 5 * sin(b / 4))
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				J("s" .. n, 66 + 6 * soft, 0, x * (12 - 32 * soft))
+				J("e" .. n, 58 - 6 * soft, 0, 0)
+				J("h" .. n, 9 + 4 * soft, 0, x * 6)
+				J("k" .. n, -16 - 7 * soft, 0, 0)
+				J("a" .. n, 7 + 3 * soft, 0, -x * 5)
+			end
+		end, up = true},
+		{"Victory", "V", function(t, J)
+			local c = t % 1.5
+			local crouch = smooth(c / 0.28) * (1 - smooth((c - 0.28) / 0.1)) + 0.7 * smooth((c - 0.86) / 0.08) * (1 - smooth((c - 0.98) / 0.35))
+			local u = math.clamp((c - 0.34) / 0.54, 0, 1)
+			local fly = 4 * u * (1 - u)
+			J("root", -6 * crouch, 0, 0, V3(0, 2.1 * fly, 0))
+			J("w", -20 * crouch + 9 * fly, 0, 0)
+			J("n", 12 * crouch + 10 * fly, 0, 0)
+			local up = smooth((c - 0.3) / 0.16) * (1 - smooth((c - 0.95) / 0.3))
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				local me = i == 2 and 1 or 0.35
+				J("s" .. n, -34 * crouch * (1 - up) + 166 * up * me + 20, 0, x * (12 + 8 * up))
+				J("e" .. n, 76 * (1 - up * me) + 10, 0, 0)
+				J("h" .. n, 52 * crouch + (i == 2 and 62 or 12) * fly, 0, x * 6)
+				J("k" .. n, -84 * crouch - (i == 2 and 86 or 42) * fly - 4, 0, 0)
+				J("a" .. n, 32 * crouch - 24 * fly, 0, 0)
+			end
+		end, hop = true},
 		{"Vibe Walk", "~", function(t, J)
 			-- кивает в такт, плечи катаются, пальцы щёлкают
 			local b = t * 5.4
@@ -34305,7 +34782,9 @@ do
 		end},
 	}
 	for i, q in ipairs(OWN) do
-		OWN[i] = {name = q[1], icon = q[2], fn = q[3], own = true}
+		local n = q[1]
+		OWN[i] = {name = n, icon = q[2], fn = q[3], own = true, up = q.up or n == "Air Guitar" or n == "Noodle Arms" or n == "Point And Laugh" or n == "Cry Baby" or n == "Robot Dance",
+			hop = q.hop or n == "Lotus Float" or n == "Head Spin" or n == "Plane Mode" or n == "Lazy Nap" or n == "Backflips" or n == "Push Ups" or n == "Star Jumps" or n == "Loser Hop" or n == "Can Can" or n == "Tornado"}
 	end
 	-- СТАРЫЕ АНИМАЦИИ ROBLOX ДЛЯ ТЕЛА R6. Их видят все. На теле R15 они не играют, поэтому показываются только на R6
 	local OLD = {
@@ -34321,7 +34800,7 @@ do
 		return hum ~= nil and hum.RigType == Enum.HumanoidRigType.R6
 	end
 	-- если на R6 эмоция из каталога не открылась, включаем похожую свою
-	local LIKE = {{"take the l", "Loser Hop"}, {"rampage", "Rage Mode"}, {"headless", "Point And Laugh"}, {"laugh", "Point And Laugh"}, {"floss", "Twist"}, {"default", "Robot Dance"}, {"robot", "Robot Dance"}, {"griddy", "Can Can"}, {"rat dance", "Chicken"},
+	local LIKE = {{"take the l", "L Dance"}, {"rampage", "Rage Mode"}, {"headless", "Point And Laugh"}, {"laugh", "Point And Laugh"}, {"floss", "Floss"}, {"griddy", "Griddy"}, {"dab", "Dab"}, {"wave", "Big Wave"}, {"salute", "Salute"}, {"clap", "Clap"}, {"shuffle", "Shuffle"}, {"celebrate", "Victory"}, {"flex", "Hero Flex"}, {"gangnam", "Pony Ride"}, {"xx", "Twist"}, {"default", "Robot Dance"}, {"robot", "Robot Dance"}, {"griddy", "Can Can"}, {"rat dance", "Chicken"},
 		{"flip", "Backflips"}, {"cry", "Cry Baby"}, {"sad", "Cry Baby"}, {"guitar", "Air Guitar"}, {"sleep", "Lazy Nap"}, {"spin", "Tornado"}, {"fly", "Plane Mode"}, {"float", "Lotus Float"}, {"shuffle", "Twist"}, {"jump", "Star Jumps"}}
 	local function likeOf(name)
 		name = name:lower()
@@ -35105,7 +35584,79 @@ do
 		end)
 	end
 	AV.emoteClip = clipOf -- нужно для проверок
+	-- ЧЕЛОВЕЧЕК: рисует живую фигурку, которая танцует эмоцию. Нужен колесу. draw(имя, секунды, яркость)
+	AV.emoteFigure = function(parent, z, props)
+		local hold = new("Frame", {BackgroundTransparency = 1, AnchorPoint = V2(0.5, 0.5), Size = UO(z, z)}, parent)
+		for k, v in pairs(props or {}) do
+			hold[k] = v
+		end
+		local bone = {}
+		for i = 1, 11 do
+			bone[i] = new("Frame", {BackgroundColor3 = WHITE, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), ZIndex = hold.ZIndex}, hold)
+			AV.corner(bone[i], 99)
+		end
+		local P, view = {}, CFrame.Angles(0, 0.42, 0)
+		local function put(k, x, y, w, move)
+			local m = CFrame.Angles(math.rad(x), math.rad(y), math.rad(w))
+			P[k] = move and CF(move) * m or m
+		end
+		local function at(v)
+			v = view * v
+			return V2(0.5 - v.X / 6.6, 0.5 - (v.Y - 0.5) / 6.6)
+		end
+		local function line(i, a, b, w)
+			a, b = at(a), at(b)
+			local d = b - a
+			local f = bone[i]
+			f.Position = UDim2.fromScale((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+			f.Size = UDim2.fromScale(d.Magnitude + w, w)
+			f.Rotation = math.deg(math.atan2(d.Y, d.X))
+		end
+		local I, DOWN = CFrame.new(), V3(0, -1, 0)
+		return function(name, t, c, alpha)
+			local q = byName(OWN, name or "")
+			hold.Visible = q ~= nil
+			if not q then
+				return false
+			end
+			table.clear(P)
+			q.fn(t, put, false, P)
+			local R = P.root or I
+			local base = R.Position
+			local Q = R.Rotation
+			local W = Q * (P.w or I).Rotation
+			local neck = base + W * V3(0, 1.75, 0)
+			local head = neck + W * (P.n or I).Rotation * V3(0, 0.62, 0)
+			local h = at(head)
+			bone[1].Position, bone[1].Size, bone[1].Rotation = UDim2.fromScale(h.X, h.Y), UDim2.fromScale(0.17, 0.17), 0
+			line(2, base + W * V3(0, 0.1, 0), base + W * V3(0, 1.45, 0), 0.15)
+			line(3, base + W * V3(-0.62, 1.42, 0), base + W * V3(0.62, 1.42, 0), 0.085)
+			for i, n in ipairs({"l", "r"}) do
+				local x = i == 1 and -1 or 1
+				local a = base + W * V3(0.66 * x, 1.4, 0)
+				local A = W * (P["s" .. n] or I).Rotation
+				local b = a + A * DOWN * 0.95
+				local d = b + A * (P["e" .. n] or I).Rotation * DOWN * 0.95
+				line(2 + i * 2, a, b, 0.08)
+				line(3 + i * 2, b, d, 0.07)
+				a = base + Q * V3(0.3 * x, 0, 0)
+				A = Q * (P["h" .. n] or I).Rotation
+				b = a + A * DOWN * 1.12
+				d = b + A * (P["k" .. n] or I).Rotation * DOWN * 1.12
+				line(6 + i * 2, a, b, 0.095)
+				line(7 + i * 2, b, d, 0.08)
+			end
+			for _, f in ipairs(bone) do
+				f.BackgroundColor3, f.BackgroundTransparency = c, 1 - alpha
+			end
+			return true
+		end
+	end
 	AV.playEmote = function(word)
+		local mine = byName(OWN, word)
+		if mine then
+			return start(mine)
+		end
 		local once = false
 		search(word, function(list)
 			if list[1] and not once then
@@ -35115,12 +35666,77 @@ do
 		end)
 	end
 	-- СВОИ ЭМОЦИИ двигают суставы сами, сразу после анимаций игры. Появляются и уходят плавно
+	local alive
 	local lastFn, legK, legPh = nil, 0, 0
 	local leanF, leanS = 0, 0
 	local POSE = {}
 	local function collect(k, x, y, z, move)
 		local m = CFrame.Angles(math.rad(x), math.rad(y), math.rad(z))
 		POSE[k] = move and CF(move) * m or m
+	end
+	-- ЖИВОЕ ТЕЛО. Каждый сустав догоняет позу своей пружиной: корпус ведёт, руки и голова приходят чуть позже и мягко доводят.
+	-- Ступни держатся за пол: высоту тела считаем по согнутым ногам, а не на глаз
+	local mv, TOP, FEEL = 0, {}, {}
+	local STIFF = {root = 30, w = 21, n = 15, sl = 17, sr = 17, el = 15, er = 15, hl = 30, hr = 30, kl = 30, kr = 30, al = 26, ar = 26}
+	local SOFT = {root = 0.9, w = 0.8, n = 0.62, sl = 0.62, sr = 0.62, el = 0.6, er = 0.6}
+	function alive(P, dt, q, hum)
+		dt = math.clamp(dt, 1e-3, 0.04)
+		if FEEL.fn ~= lastFn then
+			table.clear(FEEL)
+			FEEL.fn = lastFn
+		end
+		local body = P.root or CFrame.new()
+		if q and not q.hop then
+			-- самая нижняя ступня должна стоять ровно на полу
+			local long = puppet.r6 and 2 or math.max(1.2, hum.HipHeight)
+			local best
+			for i, n in ipairs({"l", "r"}) do
+				local h = P["h" .. n]
+				if h then
+					local a = h.Rotation
+					local b = P["k" .. n] and a * P["k" .. n].Rotation or a
+					local way = a * V3(0, -long / 2, 0) + b * V3(0, -long / 2, 0) + V3(i == 1 and -0.5 or 0.5, 0, 0)
+					local y = (body.Rotation * way).Y
+					best = best and math.min(best, y) or y
+				end
+			end
+			if best then
+				local at = body.Position
+				body = CF(at.X, math.max(0, at.Y) - long - best, at.Z) * body.Rotation
+			end
+		end
+		P.root = body
+		for k, m in pairs(P) do
+			local f = FEEL[k]
+			local goal = m.Rotation
+			if not f then
+				FEEL[k] = {r = goal, w = Vector3.zero, p = m.Position}
+			else
+				local ax, an = (goal * f.r:Inverse()):ToAxisAngle()
+				if an > math.pi then
+					an -= TAU
+				end
+				if math.abs(an) > 2.4 then
+					f.r, f.w = goal, Vector3.zero -- полный оборот: пружина тут только мешает
+				else
+					local st, z = STIFF[k] or 20, SOFT[k] or 0.85
+					for _ = 1, 2 do
+						local h = dt / 2
+						f.w += (ax * (an * st * st) - f.w * (2 * z * st)) * h
+						local turn_ = f.w.Magnitude * h
+						if turn_ > 1e-5 then
+							f.r = CFrame.fromAxisAngle(f.w.Unit, turn_) * f.r
+						end
+						ax, an = (goal * f.r:Inverse()):ToAxisAngle()
+						if an > math.pi then
+							an -= TAU
+						end
+					end
+				end
+				f.p = f.p:Lerp(m.Position, ease(dt, 24))
+				P[k] = CF(f.p) * f.r.Rotation
+			end
+		end
 	end
 	AV.on(game:GetService("RunService").Stepped, function(time, dt)
 		puppet.time = time
@@ -35174,7 +35790,29 @@ do
 			local mix = smooth(ownK)
 			table.clear(POSE)
 			lastFn(ownT, collect, puppet.r6, POSE)
-			puppet.pose(POSE, mix)
+			-- на бегу ноги остаются свои, танцует только верх: эмоция не ломает движение
+			local rb = rootOf()
+			local go = rb and rb.AssemblyLinearVelocity or Vector3.zero
+			mv += ((V3(go.X, 0, go.Z).Magnitude > 2 and 1 or 0) - mv) * ease(dt, 7)
+			alive(POSE, dt, own, hum)
+			if mv < 0.01 then
+				puppet.pose(POSE, mix)
+			else
+				table.clear(TOP)
+				for k, m in pairs(POSE) do
+					if k == "n" or k == "sl" or k == "sr" or k == "el" or k == "er" or k == "w" and not puppet.r6 then
+						TOP[k], POSE[k] = m, nil
+					end
+				end
+				if puppet.r6 then
+					POSE.w = nil
+				end
+				puppet.pose(TOP, mix)
+				local low = mix * (1 - mv)
+				if low > 0.01 then
+					puppet.pose(POSE, low)
+				end
+			end
 		end
 		-- ноги бегут сами, а эмоцию танцует только верх
 		local root = rootOf()
@@ -35935,21 +36573,206 @@ do
 	})
 end
 
--- BALLERINA: кружишься на месте или на бегу. Крутит сама физика игры, поэтому без рывков
+-- MOONWALK: едешь спиной вперёд, как в DBD. Smooth - ровно и плавно, корпус чуть водит. Jerky - будто делаешь это руками:
+-- тело уползает, ты поправляешь его короткими рывками. Поворот тела видят все. BALLERINA: кружишься на ходу. Скорость обычная
+do
+	local loop, MoonMod, SpinMod = Loop(), nil, nil
+	local function free(on)
+		local _, hum = charOf()
+		if hum then
+			hum.AutoRotate = on
+		end
+	end
+	local puppet = Puppet()
+	local function bend(k, x, z, mix)
+		puppet.turn(k, x, 0, z or 0, mix)
+	end
+	local pose = {k = 0, p = 0, hit = 0, side = 0}
+	-- ноги: одна прямая и скользит назад всей стопой, другая согнута и стоит на носке. Потом они щелчком меняются
+	local function step(dt)
+		if not MoonMod.live or pose.k < 0.01 then
+			return
+		end
+		if MoonMod.v.Legs ~= 3 then
+			-- вес переходит с ноги на ногу: корпус мягко кренится туда же, куда повернулся, плечи чуть запаздывают, голова держит взгляд
+			local c, hum = charOf()
+			if c then
+				puppet.bind(c, hum)
+				local s, k = pose.side, pose.k
+				puppet.add("root", 0.03 * k, 0, 0.07 * s * k)
+				puppet.add("w", -0.04 * k, 0.12 * s * k, 0.07 * s * k)
+				puppet.add("n", 0.03 * k, -0.3 * s * k, -0.09 * s * k)
+				puppet.add("sl", 0.1 * s * k, 0, -0.07 * k)
+				puppet.add("sr", -0.1 * s * k, 0, 0.07 * k)
+			end
+			return
+		end
+		local c, hum = charOf()
+		if not c then
+			return
+		end
+		puppet.bind(c, hum)
+		local f = pose.p % 1
+		for i, s in ipairs({"l", "r"}) do
+			local u = (f + (i == 1 and 0 or 0.5)) % 1
+			local hip, knee, foot
+			if u < 0.5 then
+				-- скользит: прямая, стопа плашмя
+				local q = u * 2
+				hip = 22 - 44 * q
+				knee = -5
+				foot = -hip - knee
+			else
+				-- на носке: пятка подскакивает и плавно опускается
+				local q = (u - 0.5) * 2
+				local up = math.min(1, q * 7) * (1 - q) ^ 0.7
+				hip = -22 + 44 * (q * q * (3 - 2 * q)) + 27 * up
+				knee = -8 - 54 * up
+				foot = -hip - knee - 38 * up
+			end
+			bend("h" .. s, hip, 0, pose.k)
+			bend("k" .. s, knee, 0, pose.k)
+			bend("a" .. s, foot, 0, pose.k)
+			bend("s" .. s, 12 * math.sin((u + 0.25) * TAU) + 6, s == "l" and -5 or 5, pose.k * 0.85)
+		end
+		-- корпус чуть подан вперёд, на смене ног кивок
+		local nod = math.max(0, math.sin(f * 2 * TAU)) * 3
+		bend("w", -7 - nod, pose.side * 5, pose.k)
+		bend("n", 5 + nod * 1.6, -pose.side * 5, pose.k)
+	end
+	AV.on(game:GetService("RunService").Stepped, function(time, dt)
+		puppet.time = time
+		step(dt)
+	end)
+	MoonMod = Module({
+		name = "Moonwalk",
+		cat = "Fun",
+		group = "turn",
+		settings = {
+			{type = "list", name = "Style", options = {"Smooth", "Jerky", "Side Slide", "To Camera"}, default = 2},
+			-- ноги: обычный бег, как в DBD. Шаги назад. Скользят по полу (это видишь только ты)
+			{type = "list", name = "Legs", options = {"Run", "Step Back", "Slide"}, default = 1},
+			{type = "slider", name = "Sway", min = 0, max = 60, step = 1, default = 20}, -- Smooth: насколько покачивает вправо-влево
+			{type = "slider", name = "Sway Speed", min = 0.3, max = 3, step = 0.1, default = 1},
+			{type = "slider", name = "Jerk Angle", min = 10, max = 100, step = 2, default = 38}, -- Jerky: на сколько уводит от прямой
+			{type = "slider", name = "Jerk Speed", min = 1, max = 18, step = 0.5, default = 8.5}, -- сколько раз в секунду поправляешься
+			{type = "toggle", name = "Catalog Dance", default = false}, -- вместо этого берёт эмоцию Moonwalk из каталога: её видят все
+		},
+		onToggle = function(on)
+			loop.off()
+			free(not on)
+			pose.k = 0
+			AV.sliding = false
+			if not on then
+				if MoonMod.rate then
+					for tr, s in pairs(MoonMod.rate) do
+						pcall(tr.AdjustSpeed, tr, s)
+					end
+					MoonMod.rate = nil
+				end
+				return
+			end
+			if MoonMod.v["Catalog Dance"] and AV.playEmote then
+				for _, m in ipairs(AV.modules) do
+					if m.name == "Emote Run" and not m.enabled then
+						setEnabled(m, true)
+					end
+				end
+				AV.playEmote("Moonwalk")
+			end
+			MoonMod.rate = setmetatable({}, {__mode = "k"})
+			local t, want, off, wait, sign, slip, tap, swing, yaw = 0, 0, 0, 0, 1, 0, 0, 0, nil
+			loop.on(function(dt)
+				local _, hum, root = charOf()
+				local cam = workspace.CurrentCamera
+				if not hum or not cam or hum.Sit then
+					return
+				end
+				t += dt
+				hum.AutoRotate = false
+				local v = MoonMod.v
+				local style, dir = v.Style, hum.MoveDirection
+				if style == 4 then
+					dir = root.Position - cam.CFrame.Position -- лицом к камере, куда бы ни шёл
+				end
+				dir = V3(dir.X, 0, dir.Z)
+				local vel = root.AssemblyLinearVelocity
+				local speed = V3(vel.X, 0, vel.Z).Magnitude
+				local moving = hum.MoveDirection.Magnitude > 0.05
+				local ground = hum.FloorMaterial ~= S.Air
+				if dir.Magnitude > 0.05 then
+					local base = math.atan2(-dir.X, -dir.Z) + (style == 3 and math.pi / 2 or math.pi)
+					if style == 2 then
+						-- РУКАМИ: игра сама тянет тело лицом по ходу, а ты коротким нажатием A или D возвращаешь его спиной.
+						-- Поэтому тело сначала плавно уползает, потом быстро дёргается обратно и чуть перелетает
+						local wide = math.rad(v["Jerk Angle"])
+						wait -= dt
+						if wait <= 0 then
+							local gap = (1 / v["Jerk Speed"]) * rnd(0.65, 1.5)
+							wait = gap
+							-- перелетел прямую на случайный угол: иногда почти попал, иногда сильно
+							local miss = math.abs(rnd(-1, 1)) ^ 0.7 * 0.55 * wide
+							sign = math.random() < 0.22 and sign or -sign
+							want, slip, tap = -sign * miss, sign * wide * rnd(0.7, 1.15) / math.max(0.07, gap), rnd(0.03, 0.055)
+						end
+						if tap > 0 then
+							tap -= dt
+							off += (want - off) * ease(dt, 46)
+						else
+							off = math.clamp(off + slip * dt, -wide * 1.2, wide * 1.2)
+						end
+					else
+						-- как маятник: вправо, влево, на краях мягко замирает. Каждый качок чуть другой, поэтому выглядит живым
+						swing += dt * 3.9 * v["Sway Speed"] * (1 + 0.18 * math.noise(t * 0.4, 7))
+						want = math.rad(v.Sway) * math.sin(swing) * (1 + 0.22 * math.noise(t * 0.5, 2))
+						off += (want - off) * ease(dt, 16)
+					end
+					local goal = base + (moving and off or 0)
+					yaw = yaw or math.atan2(-root.CFrame.LookVector.X, -root.CFrame.LookVector.Z)
+					local d = (goal - yaw + math.pi) % TAU - math.pi
+					yaw += d * ease(dt, style == 2 and 52 or 13)
+					root.CFrame = CF(root.Position) * CFrame.Angles(0, yaw, 0)
+				end
+				-- скользим только по земле и на ходу
+				local slide = moving and ground and speed > 2 and style ~= 4
+				AV.sliding = slide
+				pose.k += ((slide and 1 or 0) - pose.k) * ease(dt, 9)
+				pose.p += dt * (style == 2 and 2.1 or math.clamp(speed * 0.075, 0.7, 1.5))
+				pose.side += (math.clamp(off * (style == 2 and 1.6 or 2.2), -1, 1) - pose.side) * ease(dt, 14)
+				-- бег замедляем: так и у остальных ноги не мельтешат, а плывут
+				local an = hum:FindFirstChildOfClass("Animator")
+				for _, tr in ipairs(an and an:GetPlayingAnimationTracks() or {}) do
+					local a = tr.Animation
+					local home = a and a.Parent and a.Parent.Name
+					if home == "run" or home == "walk" then
+						local q = MoonMod.rate[tr]
+						if not q then
+							q = tr.Speed
+							MoonMod.rate[tr] = q
+						end
+						-- шаги назад - тот же бег задом наперёд
+						local how = v.Legs
+						local s = math.max(0.1, speed / 16) * (how == 1 and 0.92 or how == 2 and -0.9 or 0.55)
+						if math.abs(tr.Speed - s) > 0.05 then
+							tr:AdjustSpeed(s)
+						end
+					end
+				end
+			end, true)
+		end,
+	})
+	local spin = Loop()
+end
+
+-- BALLERINA: кружишься на месте или на бегу
 do
 	local SpinMod
 	local spin = Loop()
-	local at, turn, owner
-	local function free()
-		if turn then
-			turn:Destroy()
-			at:Destroy()
-			turn = nil
+	local function free(on)
+		local _, hum = charOf()
+		if hum then
+			hum.AutoRotate = on
 		end
-		if owner and owner.Parent then
-			owner.AutoRotate = true
-		end
-		owner = nil
 	end
 	SpinMod = Module({
 		name = "Ballerina",
@@ -35961,27 +36784,19 @@ do
 		},
 		onToggle = function(on)
 			spin.off()
-			free()
+			free(not on)
 			if not on then
 				return
 			end
-			spin.on(function()
+			spin.on(function(dt)
 				local _, hum, root = charOf()
 				if not hum or hum.Sit then
-					return free()
+					return
 				end
 				local go = not SpinMod.v["Only Standing"] or hum.MoveDirection.Magnitude < 0.05
-				if not go or turn and turn.Parent ~= root then
-					free()
-				end
+				hum.AutoRotate = not go
 				if go then
-					if not turn then
-						at = new("Attachment", {Name = "AreVisualsSpin"}, root)
-						turn = new("AngularVelocity", {Name = "AreVisualsSpin", Attachment0 = at, MaxTorque = 1e6, RelativeTo = Enum.ActuatorRelativeTo.World}, root)
-						owner = hum
-					end
-					hum.AutoRotate = false
-					turn.AngularVelocity = V3(0, SpinMod.v["Turns Per Second"] * TAU, 0)
+					root.CFrame = root.CFrame * CFrame.Angles(0, dt * SpinMod.v["Turns Per Second"] * TAU, 0)
 				end
 			end, true)
 		end,
@@ -36572,8 +37387,17 @@ do
 		if arm > 0.01 then
 			-- вещь лежит на плече, на ходу рука покачивается
 			local s = math.sin(walk) * (1 - still)
-			puppet.put("sr", CFrame.Angles(math.rad((puppet.r6 and 74 or 22) + 7 * s + 1.5 * math.sin(time * 1.8)), 0, math.rad(12)), arm)
+			puppet.put("sr", CFrame.Angles(math.rad((puppet.r6 and 46 or 22) + 7 * s + 1.5 * math.sin(time * 1.8)), 0, math.rad(puppet.r6 and 7 or 12)), arm)
 			puppet.put("er", CFrame.Angles(math.rad(96 - 5 * s), 0, 0), arm)
+		end
+		if puppet.r6 then
+			-- у R6 рука цельная и кисти нет: запоминаем, как повернулась бы кисть, и вещь в руке смотрит туда же, куда и на R15
+			local want = CFrame.Angles(math.rad(66), 0, 0)
+			if mix > 0.01 and P.sr then
+				local a = P.sr.Rotation
+				want = want:Lerp(puppet.aim(P.sr, P.er):Inverse() * a * (P.er and P.er.Rotation or CFrame.new()), mix)
+			end
+			g.q = (g.q or want):Lerp(want, ease(dt, 30))
 		end
 		if mix > 0.01 then
 			if still < 0.5 and not plan.own then
@@ -36814,6 +37638,9 @@ do
 					local hand = c:FindFirstChild("RightHand") or c:FindFirstChild("Right Arm")
 					if hand then
 						grip = hand.CFrame * CF(0, -hand.Size.Y * (hand.Name == "RightHand" and 0.2 or 0.42), 0)
+						if hand.Name == "Right Arm" and g.q then
+							grip *= g.q
+						end
 					end
 				end
 				if grip then
@@ -43811,235 +44638,6 @@ do
 	})
 end
 
--- FUN: JETPACK. Ранец с двумя турбинами: на земле тлеет, в прыжке ревёт огнём, ноги отстают от тела
-do
-	local JetMod
-	local loop, folder, puppet = Loop(), nil, AV.Puppet()
-	local air, power = 0, 0
-	-- ПРЫЖОК НА СВОЕЙ КЛАВИШЕ. Это обычный прыжок игры: такой же высоты. Если игра прыжки выключила, подпрыгивает только твоя картинка
-	local hop = 0
-	local function jump()
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not hum or hum.Health <= 0 or hum.Sit then
-			return
-		end
-		local can = (hum.UseJumpPower and hum.JumpPower or hum.JumpHeight * 6) > 1 and hum:GetStateEnabled(Enum.HumanoidStateType.Jumping)
-		if can then
-			if hum.FloorMaterial ~= S.Air then
-				hum:ChangeState(Enum.HumanoidStateType.Jumping)
-			end
-		elseif hop <= 0 then
-			hop = 1
-		end
-	end
-	AV.on(game:GetService("UserInputService").InputBegan, function(i, typing)
-		if JetMod and JetMod.live and not typing and not AV.binding and JetMod.v["Jump Key"] ~= "" and i.KeyCode.Name == JetMod.v["Jump Key"] then
-			jump()
-		end
-	end)
-	AV.on(RunService.Stepped, function(time, dt)
-		puppet.time = time
-		if hop > 0 then
-			hop = math.max(0, hop - dt / 0.62)
-			local char = player.Character
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			if hum and hum.Health > 0 then
-				puppet.bind(char, hum)
-				local u = 1 - hop
-				puppet.add("root", 0, 0, 0, V3(0, 4 * u * (1 - u) * 3.4, 0))
-				local tuck = math.sin(u * math.pi)
-				for _, k in ipairs({"hl", "hr"}) do
-					puppet.add(k, 0.5 * tuck, 0, 0)
-				end
-			end
-			power = math.max(power, 0.9 * hop)
-		end
-		air = clamp(air + ((JetMod and JetMod.live and power > 0.35) and dt * 5 or -dt * 6), 0, 1)
-		if air <= 0 or not JetMod.v.Pose then
-			return
-		end
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not hum or hum.Health <= 0 or hum.Sit then
-			return
-		end
-		puppet.bind(char, hum)
-		local A, rad = CFrame.Angles, math.rad
-		local s = math.sin(time * 9) * 0.05
-		puppet.pose({
-			root = A(rad(-9), 0, 0), w = A(rad(-5), 0, 0), n = A(rad(12), 0, 0),
-			hl = A(rad(-14) + s, 0, rad(-5)), hr = A(rad(-24) - s, 0, rad(5)), kl = A(rad(-26), 0, 0), kr = A(rad(-44), 0, 0),
-			sl = A(rad(16), 0, rad(-22)), sr = A(rad(16), 0, rad(22)), el = A(rad(30), 0, 0), er = A(rad(30), 0, 0),
-		}, air * air * (3 - 2 * air) * 0.85)
-	end)
-	JetMod = Module({
-		name = "Jetpack",
-		cat = "Fun",
-		settings = {
-			{type = "list", name = "Model", options = {"Twin Turbines", "Old Rocket", "Soda Bottles"}, default = 1},
-			{type = "color", name = "Color", default = RGB(206, 60, 48)},
-			{type = "slider", name = "Flame", min = 0.3, max = 2, step = 0.1, default = 1},
-			{type = "key", name = "Jump Key", default = "J"}, -- прыжок на этой клавише: удобно там, где пробел занят
-			{type = "toggle", name = "Show Jetpack", default = true}, -- выключи, и ранца не будет совсем, останется только прыжок
-			{type = "toggle", name = "Smoke", default = true},
-			{type = "toggle", name = "Pose", default = true}, -- в полёте тело чуть заваливается вперёд, ноги отстают
-			{type = "slider", name = "Sound", min = 0, max = 1, step = 0.05, default = 0.4},
-		},
-		onToggle = function(on)
-			loop.off()
-			if folder then
-				folder:Destroy()
-				folder = nil
-			end
-			power = 0
-			if not on then
-				return
-			end
-			local v = JetMod.v
-			if not v["Show Jetpack"] then
-				return
-			end
-			folder = fxFolder("Jetpack")
-			local ps, os = {}, {}
-			local function add(kind, size, cf, col, mat, refl, tr)
-				ps[#ps + 1] = solid(folder, kind, size, col, mat or S.Metal, tr or 0, refl or 0.12)
-				os[#os + 1] = typeof(cf) == "Vector3" and CF(cf) or cf
-			end
-			local up = CFrame.Angles(0, 0, math.pi / 2)
-			local steel, dark, col = RGB(176, 182, 194), RGB(48, 50, 58), v.Color
-			local nozzles = {}
-			for s = -1, 1, 2 do -- лямки
-				add("box", V3(0.22, 1.7, 0.07), CF(0.55 * s, 0.05, -0.62), RGB(44, 40, 38), S.Fabric, 0)
-				add("box", V3(0.22, 0.07, 1.15), CF(0.55 * s, 0.9, -0.05), RGB(44, 40, 38), S.Fabric, 0)
-			end
-			if v.Model == 1 then
-				add("box", V3(1.2, 1.3, 0.4), V3(0, 0.05, 0.75), dark)
-				add("box", V3(0.6, 0.5, 0.12), V3(0, 0.3, 0.98), col, S.SmoothPlastic)
-				add("ball", V3(0.16, 0.16, 0.1), V3(0, 0.3, 1.06), RGB(120, 255, 170), S.Neon, 0)
-				for s = -1, 1, 2 do
-					local x = 0.72 * s
-					add("cyl", V3(1.7, 0.78, 0.78), CF(x, 0.1, 0.95) * up, col, S.SmoothPlastic, 0.16)
-					add("ball", V3(0.78, 0.6, 0.78), V3(x, 0.95, 0.95), steel, nil, 0.3)
-					add("cyl", V3(0.14, 0.84, 0.84), CF(x, 0.5, 0.95) * up, steel, nil, 0.3)
-					add("cyl", V3(0.14, 0.84, 0.84), CF(x, -0.4, 0.95) * up, steel, nil, 0.3)
-					add("cyl", V3(0.3, 0.5, 0.5), CF(x, -0.85, 0.95) * up, dark)
-					add("cyl", V3(0.26, 0.74, 0.74), CF(x, -1.08, 0.95) * up, steel, nil, 0.3)
-					add("cyl", V3(0.05, 0.56, 0.56), CF(x, -1.22, 0.95) * up, RGB(255, 150, 60), S.Neon, 0)
-					add("wedge", V3(0.07, 0.8, 0.5), CF(x + 0.52 * s, -0.35, 0.95) * CFrame.Angles(0, s * math.pi / 2, 0), steel)
-					nozzles[#nozzles + 1] = V3(x, -1.25, 0.95)
-				end
-			elseif v.Model == 2 then
-				add("cyl", V3(2.2, 1.05, 1.05), CF(0, 0.1, 1.1) * up, col, S.SmoothPlastic, 0.14)
-				for i = 1, 5 do
-					local w = 1.05 * (1 - (i - 1) / 5) ^ 0.7
-					add("cyl", V3(0.2, w, w), CF(0, 1.2 + i * 0.18, 1.1) * up, steel, nil, 0.25)
-				end
-				for i = 0, 3 do
-					add("wedge", V3(0.08, 0.9, 0.65), CF(0, -0.7, 1.1) * CFrame.Angles(0, i * math.pi / 2 + 0.78, 0) * CF(0, 0, 0.75) * CFrame.Angles(0, math.pi, 0), steel)
-				end
-				add("cyl", V3(0.1, 1.1, 1.1), CF(0, 0.6, 1.1) * up, steel)
-				add("cyl", V3(0.35, 0.8, 0.8), CF(0, -1.15, 1.1) * up, dark)
-				add("ball", V3(0.42, 0.42, 0.14), V3(0, 0.25, 1.6), RGB(150, 220, 255), S.Glass, 0.2, 0.2)
-				nozzles[1] = V3(0, -1.35, 1.1)
-			else
-				for s = -1, 1, 2 do
-					local x = 0.5 * s
-					add("cyl", V3(1.5, 0.76, 0.76), CF(x, 0.25, 0.95) * up, RGB(120, 214, 130), S.Glass, 0.15, 0.35)
-					add("cyl", V3(1, 0.68, 0.68), CF(x, 0.35, 0.95) * up, RGB(70, 34, 20), S.Glass, 0.1, 0.1)
-					add("cyl", V3(0.55, 0.79, 0.79), CF(x, 0.3, 0.95) * up, col, S.SmoothPlastic, 0)
-					add("ball", V3(0.76, 0.7, 0.76), V3(x, -0.5, 0.95), RGB(120, 214, 130), S.Glass, 0.15, 0.35)
-					add("cyl", V3(0.4, 0.26, 0.26), CF(x, -0.95, 0.95) * up, RGB(240, 240, 240), S.SmoothPlastic, 0)
-					nozzles[#nozzles + 1] = V3(x, -1.15, 0.95)
-				end
-				add("box", V3(1.9, 0.18, 0.86), V3(0, 0.62, 0.95), RGB(150, 152, 160), S.Fabric, 0)
-				add("box", V3(1.9, 0.18, 0.86), V3(0, -0.12, 0.95), RGB(150, 152, 160), S.Fabric, 0)
-			end
-			local root_ = AV.glue(folder, ps, os)
-			local soda = v.Model == 3
-			local jets = {}
-			for i, p in ipairs(nozzles) do
-				local at = new("Attachment", {Position = p}, root_)
-				local tip = new("Attachment", {Position = p - V3(0, 2, 0)}, root_)
-				jets[i] = {
-					core = skin(new("Beam", {Attachment0 = at, Attachment1 = tip, FaceCamera = true, Segments = 1, Width0 = 0.5, Width1 = 0.05, Color = soda and cs(WHITE, RGB(255, 236, 214)) or cs(RGB(220, 236, 255), RGB(90, 150, 255)), LightEmission = 1, LightInfluence = 0, Transparency = ns(0, 0.05, 1, 1), TextureMode = Enum.TextureMode.Stretch, TextureLength = 1}, root_), "band"), tip = tip, p = p,
-					fire = skin(new("ParticleEmitter", {Rate = 0, Lifetime = NR(0.12, 0.3), Speed = NR(12, 20), EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = V2(7, 7), Rotation = NR(0, 360), Size = ns(0, 0.6 * v.Flame, 1, 0.1), Transparency = ns(0, 0.15, 1, 1), Color = soda and cs(WHITE, RGB(214, 180, 150)) or cs(RGB(255, 236, 180), RGB(255, 96, 24)), LightEmission = soda and 0.3 or 1, LightInfluence = 0}, at), soda and "smoke" or "flame"),
-					smoke = skin(new("ParticleEmitter", {Rate = 0, Lifetime = NR(0.8, 1.9), Speed = NR(3, 8), EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = V2(18, 18), Drag = 2, Rotation = NR(0, 360), RotSpeed = NR(-50, 50), Acceleration = V3(0, 1, 0), Size = ns(0, 0.5, 1, 2.8), Transparency = ns(0, 0.75, 0.2, 0.6, 1, 1), Color = cs(soda and RGB(250, 246, 240) or RGB(206, 206, 212)), LightEmission = 0, LightInfluence = 0.9}, at), "smoke"),
-				}
-			end
-			local lamp = new("PointLight", {Color = soda and WHITE or RGB(255, 170, 90), Range = 16, Brightness = 0}, root_)
-			-- куда упирается струя: пыль стелется в стороны
-			local dirt = fxPart(folder, {Transparency = 1, Size = V3(1.6, 0.1, 1.6), CFrame = AV.AWAY})
-			local sweep = {}
-			for i = 0, 3 do
-				local a = new("Attachment", {CFrame = CFrame.Angles(0, i * math.pi / 2, 0)}, dirt)
-				sweep[i + 1] = skin(new("ParticleEmitter", {Rate = 0, Lifetime = NR(0.5, 1.2), Speed = NR(9, 20), EmissionDirection = Enum.NormalId.Front, SpreadAngle = V2(6, 46), Drag = 3.4, Rotation = NR(0, 360), RotSpeed = NR(-50, 50), Acceleration = V3(0, 2.4, 0), Size = ns(0, 0.7, 1, 3.4), Transparency = ns(0, 0.72, 0.4, 0.8, 1, 1), Color = cs(soda and WHITE or RGB(196, 184, 166)), LightInfluence = 1}, a), "smoke")
-			end
-			local spot, sf, sg = plate(folder, 7, 7, 128, 128, true)
-			sg.LightInfluence = 0
-			local warm = skin(photo(sf, nil, {ImageColor3 = soda and WHITE or RGB(255, 160, 80), ImageTransparency = 1}), "glow")
-			local roar = new("Sound", {Looped = true, Volume = 0, RollOffMaxDistance = 90}, root_)
-			if v.Sound > 0 then
-				local grit = {}
-				for i = 0, 4095 do
-					grit[i] = math.random() * 2 - 1
-				end
-				local a, b = 0, 0
-				AV.synth("cache/m19_jet.wav", 1, function(t)
-					-- шум через два простых фильтра: глухой рёв без свиста
-					a += (grit[math.floor(t * 22050) % 4096] - a) * 0.13
-					b += (a - b) * 0.3
-					return b * 3.1 * (0.85 + 0.15 * math.sin(TAU * 23 * t)) * math.min(1, t * 30, (1 - t) * 30)
-				end, function(id)
-					if id and roar.Parent then
-						roar.SoundId = id
-						roar:Play()
-					end
-				end)
-			end
-			loop.on(function(dt)
-				local char = player.Character
-				local hum = char and char:FindFirstChildOfClass("Humanoid")
-				local body = char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso"))
-				if not body or not hum then
-					root_.CFrame = CF(0, -5000, 0)
-					return
-				end
-				local fly = hum.FloorMaterial == S.Air and hum.Health > 0
-				local vy = body.AssemblyLinearVelocity.Y
-				local want = fly and clamp(0.75 + vy / 60, 0.45, 1.25) or 0.07
-				power += (want - power) * AV.ease(dt, want > power and 14 or 6)
-				local shake = power * 0.02
-				root_.CFrame = body.CFrame * CF(rnd(-shake, shake), rnd(-shake, shake) + 0.05, body.Size.Z / 2 - 0.5)
-				for _, j in ipairs(jets) do
-					local f = power * v.Flame * (0.85 + 0.3 * math.random())
-					j.tip.Position = j.p - V3(0, 0.25 + 2.7 * f, 0)
-					j.core.Width0 = 0.3 + 0.34 * math.min(1, f)
-					j.fire.Rate = (power > 0.2 and 90 or 6) * power * perf.lite(0.5)
-					j.smoke.Rate = v.Smoke and (power > 0.2 and 34 or 3) * perf.lite(0.5) or 0
-				end
-				local hit = power > 0.25 and AV.floorAt(root_.Position, 13, folder)
-				local push = hit and clamp(1 - (root_.Position.Y - hit.Position.Y - 2.5) / 11, 0, 1) * math.min(1, power) or 0
-				if push > 0 then
-					dirt.CFrame = CF(hit.Position + V3(0, 0.25, 0))
-					spot.CFrame = CF(hit.Position + V3(0, 0.07, 0))
-				end
-				for _, e in ipairs(sweep) do
-					e.Rate = push > 0.05 and 20 * push * perf.lite(0.4) or 0
-				end
-				warm.ImageTransparency = push > 0 and 1 - 0.5 * push * (0.85 + 0.3 * math.random()) or 1
-				lamp.Brightness = 3.4 * math.min(1.2, power) * (0.85 + 0.3 * math.random())
-				roar.Volume, roar.PlaybackSpeed = v.Sound * clamp(power, 0, 1), 0.7 + 0.5 * power
-			end, true)
-		end,
-		onChange = function(name)
-			if JetMod.live and (name == "Model" or name == "Color" or name == "Flame" or name == "Show Jetpack") then
-				setEnabled(JetMod, false)
-				setEnabled(JetMod, true)
-			end
-		end,
-	})
-end
 -- CURSOR. Свой курсор и свой значок для Shift Lock. Стандартную стрелку прячем, поверх всего рисуем свою
 do
 	local CurMod
@@ -46413,7 +47011,8 @@ do
 		return skin(photo(b, nil, {ImageColor3 = col, ImageTransparency = tr or 0.5}), "glow"), b
 	end
 
-	-- WORLD: CHRISTMAS TREE
+	-- WORLD: CHRISTMAS TREE. Ель из тысяч хвоинок: ветки, снег, шары с бликами и подарки посчитаны заранее в 3D с восьми сторон.
+	-- Обходишь её кругом - картинка мягко сменяется на вид с этой стороны. Огни лежат отдельным слоем и живут своей жизнью
 	do
 		local TreeMod
 		local loop, folder, q = Loop(), nil, nil
@@ -46423,108 +47022,42 @@ do
 			end
 			folder = fxFolder("ChristmasTree")
 			local v = TreeMod.v
-			local H, C = v.Height, LIGHTS[v.Lights]
-			local lite = perf.lite(0.55)
-			q = {t = 0, bulbs = {}, halos = {}, at = at}
-			local base = CF(at) * A(0, yaw, 0)
-			local function put(kind, size, cf, col, mat, tr, refl)
-				local p = solid(folder, kind, size, col, mat, tr, refl)
-				p.CFrame = base * cf
-				return p
-			end
-			-- ствол и тёмная серединка, чтобы ёлка не просвечивала
-			put("cyl", V3(H * 0.2, H * 0.05, H * 0.05), CF(0, H * 0.1, 0) * A(0, 0, math.pi / 2), RGB(74, 50, 34), S.Wood)
-			local tiers = lite < 1 and 7 or 9
-			for k = 0, tiers - 1 do
-				local f = k / (tiers - 1)
-				local y, len = H * (0.17 + 0.71 * f), H * 0.37 * (1 - 0.8 * f)
-				put("ball", V3(len * 1.05, len * 0.9, len * 1.05), CF(0, y, 0), RGB(13, 34, 20), S.Grass)
-				local n = math.floor((11 - 5 * f) * (lite < 1 and 0.75 or 1))
-				for i = 1, n do
-					local a = (i + k * 0.5) / n * TAU + rnd(-0.12, 0.12)
-					local droop = math.rad(38 - 20 * f + rnd(-5, 5))
-					local L = len * rnd(0.98, 1.16)
-					local out = V3(math.sin(a) * math.cos(droop), -math.sin(droop), math.cos(a) * math.cos(droop))
-					local side = V3(math.cos(a), 0, -math.sin(a))
-					for cross = 0, (i % 2 == 0 and lite == 1) and 1 or 0 do
-						local p = fxPart(folder, {Transparency = 1, Size = V3(L * 0.98, L * 1.22, 0.02)})
-						local right = cross == 0 and side or out:Cross(side)
-						p.CFrame = base * CFrame.fromMatrix(V3(0, y + len * 0.26, 0) + out * L * 0.6, right, out)
-						for _, face in ipairs({"Front", "Back"}) do
-							local d = new("Decal", {Face = Enum.NormalId[face], Color3 = Color3.new(1, 1, 1):Lerp(RGB(170, 200, 180), rnd(0, 0.5))}, p)
-							own("ny_fir", function(id)
-								if d.Parent then
-									d.Texture = id
-								end
-							end)
-						end
-					end
-				end
-				-- шары висят на кончиках лап
-				if k < tiers - 1 then
-					for i = 1, math.max(2, math.floor((5 - 2 * f) * lite + 0.5)) do
-						local a = (i + k * 0.37) / (5 - 2 * f) * TAU
-						local r = len * 0.93
-						local s = H * (0.032 + 0.008 * math.sin(i * 7 + k))
-						local c = ({RGB(200, 24, 34), RGB(222, 170, 72), RGB(196, 206, 220), RGB(36, 92, 190), RGB(150, 24, 60)})[(i + k) % 5 + 1]
-						put("ball", V3(s, s, s), CF(math.sin(a) * r, y - len * 0.3, math.cos(a) * r), c, S.SmoothPlastic, 0, 0.28)
-						put("cyl", V3(s * 0.24, s * 0.26, s * 0.26), CF(math.sin(a) * r, y - len * 0.3 + s * 0.52, math.cos(a) * r) * A(0, 0, math.pi / 2), RGB(226, 186, 96), S.Metal)
-					end
+			local h = v.Height * 1.4
+			local w = h / 2
+			q = {at = at, yaw = yaw, t = 0, h = h, view = nil}
+			local p, f, sg = plate(folder, w, h, 512, 1024)
+			sg.LightInfluence, sg.Brightness = 0.55, 1.15
+			local lp, lf, lg = plate(folder, w, h, 512, 1024)
+			lg.LightInfluence, lg.Brightness = 0, 1.9
+			q.p, q.lp = p, lp
+			q.body, q.fire = {}, {}
+			for n = 1, 2 do
+				q.body[n] = AV.vol.sheet(f, "x_tree", {ZIndex = n, ImageTransparency = n == 1 and 0 or 1})
+				-- два слоя огней мигают навстречу друг другу, и по каждому бежит волна
+				q.fire[n] = {}
+				for k = 1, 2 do
+					local s = AV.vol.sheet(lf, "x_treel", {ZIndex = n * 2 + k, ImageTransparency = 1})
+					s.g = new("UIGradient", {Rotation = 90}, s.l)
+					q.fire[n][k] = s
 				end
 			end
-			-- гирлянда идёт по спирали снизу вверх
-			local n = math.floor(96 * lite)
-			for i = 1, n do
-				local f = i / n
-				local a, y = f * TAU * 6.4, H * (0.13 + 0.76 * f)
-				local r = H * 0.375 * (1 - 0.86 * f) + H * 0.012
-				local s = H * 0.017
-				local c = C[i % 4 + 1]
-				local p = put("ball", V3(s, s * 1.3, s), CF(math.sin(a) * r, y - H * 0.03, math.cos(a) * r), c, S.Neon)
-				q.bulbs[i] = {p = p, c = c, f = f}
-				if i % (lite < 1 and 5 or 3) == 0 then
-					q.halos[#q.halos + 1] = {l = halo(p, s * 7, c, 1), i = i, f = f}
-				end
-			end
-			-- звезда: пять лучей, два слоя, свечение
-			local top = CF(0, H * 0.955, 0)
-			for i = 0, 4 do
-				local turn = A(0, 0, i * TAU / 5)
-				put("ball", V3(H * 0.018, H * 0.078, H * 0.026), top * turn * CF(0, H * 0.026, 0), RGB(255, 226, 140), S.Neon)
-				put("ball", V3(H * 0.03, H * 0.05, H * 0.02), top * turn * CF(0, H * 0.014, 0), RGB(255, 240, 190), S.Neon)
-			end
-			local hub = fxPart(folder, {Transparency = 1, Size = V3(0.2, 0.2, 0.2)})
-			hub.CFrame = base * top
-			q.star, q.starGui = halo(hub, H * 0.36, RGB(255, 214, 120), 1)
-			q.lamp = new("PointLight", {Color = C[1]:Lerp(RGB(255, 226, 180), 0.5), Range = math.min(60, H * 2.4), Brightness = 0}, fxPart(folder, {Transparency = 1, Size = V3(0.2, 0.2, 0.2), CFrame = base * CF(0, H * 0.3, H * 0.4)}))
-			q.burst = skin(new("ParticleEmitter", {Rate = 0, Lifetime = NR(0.7, 1.7), Speed = NR(H * 0.2, H * 0.6), SpreadAngle = V2(180, 180), Drag = 2, Acceleration = V3(0, -H * 0.18, 0), Size = ns(0, H * 0.022, 1, 0), Transparency = ns(0, 0, 0.7, 0.2, 1, 1), Color = cs(RGB(255, 240, 200), RGB(255, 190, 90)), LightEmission = 1, LightInfluence = 0, Brightness = 2}, hub), "glint")
-			-- сугроб и подарки
-			put("ball", V3(H * 0.86, H * 0.075, H * 0.86), CF(0, 0, 0), RGB(240, 246, 255), S.Snow or S.Sand)
-			if v.Presents then
-				local wrap = {{RGB(190, 28, 38), RGB(240, 206, 110)}, {RGB(26, 92, 62), RGB(236, 236, 240)}, {RGB(38, 74, 160), RGB(226, 190, 96)}, {RGB(240, 236, 226), RGB(200, 30, 44)}, {RGB(120, 40, 130), RGB(240, 214, 130)}, {RGB(214, 160, 60), RGB(150, 20, 36)}}
-				for i = 1, 6 do
-					local a = i / 6 * TAU + 0.3
-					local w, h, d = H * rnd(0.065, 0.11), H * rnd(0.05, 0.1), H * rnd(0.065, 0.11)
-					local cf = CF(math.sin(a) * H * 0.3, H * 0.03 + h / 2, math.cos(a) * H * 0.3) * A(0, a + rnd(-0.5, 0.5), 0)
-					local c = wrap[i]
-					put("box", V3(w, h, d), cf, c[1], S.SmoothPlastic, 0, 0.05)
-					put("box", V3(w * 1.02, h * 1.02, d * 0.17), cf, c[2], S.Fabric)
-					put("box", V3(w * 0.17, h * 1.02, d * 1.02), cf, c[2], S.Fabric)
-					for s = -1, 1, 2 do
-						put("ball", V3(w * 0.34, h * 0.13, d * 0.17), cf * CF(s * w * 0.14, h * 0.55, 0) * A(0, 0.4, s * 0.5), c[2], S.Fabric)
-					end
-				end
-			end
+			-- тень и свет у корней
+			local gp, gf, gg = plate(folder, w * 1.5, w * 1.5, 256, 256, true)
+			gp.CFrame = CF(at + V3(0, 0.05, 0))
+			gg.LightInfluence = 0
+			skin(photo(gf, nil, {ImageColor3 = BLACK, ImageTransparency = 0.35, Size = UDim2.fromScale(0.8, 0.8)}), "glow")
+			q.warm = skin(photo(gf, nil, {ImageColor3 = RGB(255, 190, 110), ImageTransparency = 1, ZIndex = 2}), "glow")
+			-- звезда светит сильнее всего
+			local top = fxPart(folder, {Transparency = 1, Size = V3(0.2, 0.2, 0.2), CFrame = CF(at + V3(0, h * 0.705, 0))})
+			q.star = halo(top, h * 0.24, RGB(255, 214, 130), 1)
+			q.burst = skin(new("ParticleEmitter", {Enabled = false, Rate = 0, Lifetime = NR(0.7, 1.7), Speed = NR(4, 13), SpreadAngle = V2(180, 180), Drag = 2.4, Acceleration = V3(0, -5, 0), Size = ns(0, 0, 0.2, 0.5, 1, 0), Color = cs(RGB(255, 244, 200), RGB(255, 190, 90)), LightEmission = 1, LightInfluence = 0, Brightness = 3}, top), "glint")
+			local mid = fxPart(folder, {Transparency = 1, Size = V3(w * 0.7, h * 0.7, w * 0.7), CFrame = CF(at + V3(0, h * 0.45, 0))})
+			q.lamp = new("PointLight", {Color = LIGHTS[v.Lights][1], Range = math.min(60, h * 1.5), Brightness = 0}, mid)
+			-- искорки в ветках и снежинки вокруг
+			skin(new("ParticleEmitter", {Rate = 9 * perf.lite(0.4), Lifetime = NR(0.5, 1.2), Speed = NR(0), Shape = Enum.ParticleEmitterShape.Cylinder, Size = ns(0, 0, 0.5, h * 0.032, 1, 0), RotSpeed = NR(-60, 60), Color = cs(RGB(255, 236, 190)), LightEmission = 1, LightInfluence = 0, Brightness = 3}, mid), "glint")
 			if v.Snow then
-				local sky = fxPart(folder, {Transparency = 1, Size = V3(H * 1.7, 0.2, H * 1.7), CFrame = base * CF(0, H * 1.25, 0)})
-				for i = 1, 2 do
-					local e = new("ParticleEmitter", {Rate = 13 * lite, Lifetime = NR(6, 9), Speed = NR(H * 0.1, H * 0.17), EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = V2(14, 14), Rotation = NR(0, 360), RotSpeed = NR(-40, 40), Size = ns(H * 0.017), Transparency = ns(0, 1, 0.1, 0.1, 0.85, 0.2, 1, 1), LightEmission = 0.4, LightInfluence = 0.5, Acceleration = V3(0.25, 0, 0.12)}, sky)
-					own("ny_flake" .. i, function(id)
-						if e.Parent then
-							e.Texture = id
-						end
-					end)
-				end
+				local sky = fxPart(folder, {Transparency = 1, Size = V3(w * 2.2, 0.2, w * 2.2), CFrame = CF(at + V3(0, h * 1.12, 0))})
+				skin(new("ParticleEmitter", {Rate = 26 * perf.lite(0.4), Lifetime = NR(h / 3.4, h / 2.3), Speed = NR(2.2, 3.4), EmissionDirection = Enum.NormalId.Bottom, SpreadAngle = V2(12, 12), Rotation = NR(0, 360), RotSpeed = NR(-40, 40), Size = ns(NR(0.1, 0.2).Max), Transparency = ns(0, 1, 0.1, 0.15, 0.85, 0.2, 1, 1), Color = cs(WHITE), LightInfluence = 0.5}, sky), "glow")
 			end
 		end
 		local function spot()
@@ -46545,9 +47078,8 @@ do
 			cat = "World",
 			settings = {
 				{type = "slider", name = "Height", min = 6, max = 60, step = 1, default = 17},
-				{type = "list", name = "Lights", options = LIGHT_NAMES, default = 1},
+				{type = "list", name = "Lights", options = LIGHT_NAMES, default = 2},
 				{type = "slider", name = "Speed", min = 0.2, max = 4, step = 0.1, default = 1},
-				{type = "toggle", name = "Presents", default = true},
 				{type = "toggle", name = "Snow", default = true},
 				{type = "button", name = "Put It Here", fn = function()
 					place, yaw = spot()
@@ -46566,7 +47098,6 @@ do
 					place = nil
 					return
 				end
-				local acc = 1
 				loop.on(function(dt)
 					if TreeMod.stale and q then
 						TreeMod.stale = false
@@ -46580,52 +47111,86 @@ do
 						end
 						build(place, yaw)
 					end
-					q.t += dt
-					acc += dt
-					if acc < 0.05 then
+					local cam = workspace.CurrentCamera
+					if not cam then
 						return
 					end
-					acc = 0
-					-- огни зажигаются снизу вверх, потом вспыхивает звезда
+					q.t += dt
 					local t, sp = q.t, TreeMod.v.Speed
-					local lit = t / 2.4
-					for i, b in ipairs(q.bulbs) do
-						local k = step(lit, b.f - 0.05, b.f + 0.02) * wave(t, i, sp)
-						local c = math.floor(k * 14 + 0.5)
-						if b.k ~= c then
-							b.k = c
-							b.p.Color = b.c:Lerp(BLACK, 0.8 * (1 - c / 14))
+					local eye = cam.CFrame.Position
+					local d = V3(eye.X - q.at.X, 0, eye.Z - q.at.Z)
+					d = d.Magnitude > 0.1 and d.Unit or V3(0, 0, 1)
+					-- растёт из земли, чуть перелетает и успокаивается
+					local up = t < 0.9 and 1 - math.exp(-7 * t) * math.cos(t * 9) or 1
+					local mid = q.at + V3(0, q.h * 0.445 * up, 0)
+					local cf = CFrame.lookAt(mid, mid + d)
+					q.p.Size, q.lp.Size = V3(q.h / 2, q.h * up, 0.05), V3(q.h / 2, q.h * up, 0.05)
+					q.p.CFrame, q.lp.CFrame = cf, cf * CF(0, 0, -0.06)
+					-- с какой стороны смотрим
+					local a = (math.atan2(d.X, d.Z) - (q.yaw or 0)) / TAU * 8
+					local view = math.floor(-a + 0.5) % 8
+					if q.view == nil then
+						q.view, q.last, q.mix = view, view, 1
+					elseif view ~= q.view and q.mix >= 1 and math.abs((-a - q.view + 4) % 8 - 4) > 0.62 then
+						q.last, q.view, q.mix = q.view, view, 0
+					end
+					q.mix = math.min(1, q.mix + dt / 0.35)
+					q.body[1].set(q.mix >= 1 and q.view or q.last)
+					q.body[2].set(q.view)
+					q.body[2].l.ImageTransparency = q.mix >= 1 and 1 or 1 - q.mix
+					-- огни загораются снизу вверх, потом вспыхивает звезда
+					local lit = clamp((t - 0.7) / 2.2, 0, 1)
+					local C = LIGHTS[TreeMod.v.Lights]
+					for n = 1, 2 do
+						local vis = n == 1 and 1 - q.mix or q.mix
+						for k = 1, 2 do
+							local s = q.fire[n][k]
+							s.set(n == 1 and q.last or q.view)
+							local beat = 0.62 + 0.38 * math.sin(t * sp * 2.1 + (k == 1 and 0 or math.pi))
+							s.l.ImageTransparency = 1 - vis * beat * (k == 1 and 1 or 0.85)
+							s.l.ImageColor3 = TreeMod.v.Lights == 2 and WHITE or C[k]
+							-- бегущая волна: полосы света едут вверх, а то, что выше огня, ещё не зажглось
+							local off = (t * sp * 0.16 + (k == 1 and 0 or 0.5)) % 1
+							local y = 1 - lit
+							if lit < 1 then
+								s.g.Transparency = y > 0.01 and y < 0.98 and ns(0, 1, y, 1, math.min(0.99, y + 0.02), 0, 1, 0) or ns(1)
+							else
+								local p0, p1 = (1.2 - off * 1.4), (1.05 - off * 1.4)
+								local lo, hi = clamp(p1 - 0.12, 0.002, 0.97), clamp(p0, 0.01, 0.99)
+								s.g.Transparency = hi - lo > 0.03 and ns(0, 0.35, lo, 0.35, (lo + hi) / 2, 0, hi, 0.35, 1, 0.35) or ns(0.35)
+							end
 						end
 					end
-					for _, h in ipairs(q.halos) do
-						h.l.ImageTransparency = 1 - 0.5 * step(lit, h.f - 0.05, h.f + 0.02) * wave(t, h.i, sp)
-					end
-					local s = step(t, 2.5, 2.9)
+					local s = step(t, 2.8, 3.2)
 					if s > 0 and not q.popped then
 						q.popped = true
 						q.burst:Emit(60)
 					end
-					q.star.ImageTransparency = 1 - s * (0.55 + 0.08 * math.sin(t * 2.2))
-					q.lamp.Brightness = (0.7 * step(lit, 0, 1) + 0.7 * s) * (0.94 + 0.06 * math.sin(t * 3.1))
+					q.star.ImageTransparency = 1 - s * (0.62 + 0.1 * math.sin(t * 2.2))
+					q.warm.ImageTransparency = 1 - 0.34 * lit * (0.92 + 0.08 * math.sin(t * 3.1))
+					q.lamp.Brightness = (0.8 * lit + 0.7 * s) * (0.94 + 0.06 * math.sin(t * 3.1))
+					q.lamp.Color = C[math.floor(t * sp * 0.5) % 4 + 1]:Lerp(RGB(255, 206, 140), 0.55)
 				end)
 			end,
 			onChange = function(name)
-				if name ~= "Speed" and name ~= "Put It Here" then
+				if name == "Height" or name == "Snow" then
 					TreeMod.stale = true
 				end
 			end,
 		})
 	end
 
-	-- EFFECTS: GARLAND. Гирлянда обмотана вокруг тебя, каждая лампочка держится за свою часть тела
+	-- EFFECTS: GARLAND. Тонкая нить с живыми огоньками: через плечи, косыми витками по телу, по рукам и ногам. Провод провисает,
+	-- у каждого огонька горячая точка и мягкий ореол, волна света бежит от плеч к ногам
 	do
 		local GarMod
 		local loop, folder, limbs, bulbs, who = Loop(), nil, {}, {}, nil
-		-- часть тела, сколько витков, сколько лампочек
+		-- часть тела, витков, огоньков, где начинается и кончается по высоте, наклон витка
 		local WRAP = {
-			{"UpperTorso", 2.1, 13}, {"LowerTorso", 0.9, 5}, {"LeftUpperArm", 1, 4}, {"LeftLowerArm", 1, 4}, {"RightUpperArm", 1, 4}, {"RightLowerArm", 1, 4},
-			{"LeftUpperLeg", 1, 4}, {"LeftLowerLeg", 1, 4}, {"RightUpperLeg", 1, 4}, {"RightLowerLeg", 1, 4},
-			{"Torso", 2.8, 17}, {"Left Arm", 2, 8}, {"Right Arm", 2, 8}, {"Left Leg", 2, 8}, {"Right Leg", 2, 8},
+			{"UpperTorso", 2.2, 17, 0.44, -0.46, 0.16}, {"LowerTorso", 1, 7, 0.3, -0.3, 0.1},
+			{"LeftUpperArm", 1.3, 6, 0.4, -0.46, 0.1}, {"LeftLowerArm", 1.3, 6, 0.46, -0.4, 0.1}, {"RightUpperArm", 1.3, 6, 0.4, -0.46, 0.1}, {"RightLowerArm", 1.3, 6, 0.46, -0.4, 0.1},
+			{"LeftUpperLeg", 1.2, 6, 0.4, -0.46, 0.1}, {"LeftLowerLeg", 1.2, 6, 0.46, -0.36, 0.1}, {"RightUpperLeg", 1.2, 6, 0.4, -0.46, 0.1}, {"RightLowerLeg", 1.2, 6, 0.46, -0.36, 0.1},
+			{"Torso", 3, 24, 0.46, -0.46, 0.13}, {"Left Arm", 2.6, 13, 0.42, -0.4, 0.06}, {"Right Arm", 2.6, 13, 0.42, -0.4, 0.06}, {"Left Leg", 2.3, 12, 0.42, -0.36, 0.06}, {"Right Leg", 2.3, 12, 0.42, -0.36, 0.06},
 		}
 		local function build(char)
 			if folder then
@@ -46634,37 +47199,52 @@ do
 			folder, limbs, bulbs, who = fxFolder("Garland"), {}, {}, char
 			local v = GarMod.v
 			local C = v["Own Color"] and {v.Color, v.Color:Lerp(WHITE, 0.4), v.Color, v.Color:Lerp(WHITE, 0.2)} or LIGHTS[v.Lights]
-			local s = 0.13 * v["Bulb Size"]
+			local z = v["Bulb Size"]
+			local serial = 0
 			for w, row in ipairs(WRAP) do
 				local part = char:FindFirstChild(row[1])
 				if part then
-					local ps, os = {}, {}
-					local n = math.max(3, math.floor(row[3] * perf.lite(0.7)))
+					local hub = fxPart(folder, {Transparency = 1, Size = V3(0.1, 0.1, 0.1)})
+					local n = math.max(4, math.floor(row[3] * perf.lite(0.55)))
+					local side = row[1]:find("Right") and -1 or 1
 					local last
-					for i = 0, n do
-						local f = i / n
-						local a = f * row[2] * TAU + w
-						-- виток прижат к телу: деталь прямоугольная, поэтому берём скруглённый прямоугольник
-						local x, z = math.sin(a), math.cos(a)
-						local k = 1 / (math.abs(x) ^ 5 + math.abs(z) ^ 5) ^ 0.2
-						local at = V3(x * k * (part.Size.X / 2 + 0.05), (0.42 - 0.84 * f) * part.Size.Y, z * k * (part.Size.Z / 2 + 0.05))
+					local size = part.Size
+					-- между огоньками есть ещё одна опора, чтобы провод огибал углы, а не резал сквозь тело
+					for i = 0, n * 2 do
+						local f = i / (n * 2)
+						local a = side * f * row[2] * TAU + w * 1.7
+						local x, c = math.sin(a), math.cos(a)
+						-- нить лежит на теле и идёт косо, а не ровными кольцами
+						local k = 1 / (math.abs(x) ^ 9 + math.abs(c) ^ 9) ^ (1 / 9)
+						local y = row[4] + (row[5] - row[4]) * f + row[6] * x * 0.8 + 0.02 * math.sin(i * 1.15) - (i % 2 == 1 and 0.022 or 0)
+						local at = V3(x * k * (size.X / 2 + 0.07), clamp(y, -0.49, 0.49) * size.Y, c * k * (size.Z / 2 + 0.07))
+						local pin = new("Attachment", {Position = at}, hub)
 						if last then
-							local d = at - last
-							ps[#ps + 1] = solid(folder, "cyl", V3(d.Magnitude * 1.04, 0.035, 0.035), RGB(22, 60, 34), S.SmoothPlastic)
-							os[#os + 1] = CFrame.lookAt((at + last) / 2, at) * A(0, math.pi / 2, 0)
+							new("Beam", {Attachment0 = last, Attachment1 = pin, FaceCamera = true, Segments = 1, Width0 = 0.07, Width1 = 0.07, Color = cs(RGB(18, 52, 30)), LightInfluence = 1, LightEmission = 0, Transparency = ns(0)}, hub)
 						end
-						last = at
-						local c = C[(i + w) % 4 + 1]
-						local b = solid(folder, "ball", V3(s, s * 1.45, s), c, S.Neon)
-						ps[#ps + 1] = b
-						os[#os + 1] = CF(at * 1.03) * A(x * 0.4, 0, z * 0.4)
-						bulbs[#bulbs + 1] = {p = b, c = c, i = i + w, l = i % 2 == 0 and v.Glow and halo(b, s * 6, c, 0.6) or nil}
+						last = pin
+						if i % 2 == 0 then
+							serial += 1
+							local col = C[serial % 4 + 1]
+							local b = new("BillboardGui", {Adornee = pin, Size = UDim2.fromScale(1.15 * z, 1.15 * z), LightInfluence = 0, Brightness = 2.2, MaxDistance = 260, StudsOffset = V3(0, 0, 0.5)}, pin)
+							local g = skin(photo(b, nil, {ImageColor3 = col, ImageTransparency = 0.4}), "glow")
+							-- сама лампочка: цветное стекло с горячей серединой и бликом
+							local core = new("Frame", {BackgroundColor3 = col, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.12, 0.17), Rotation = rnd(-28, 28), ZIndex = 3}, b)
+							AV.corner(core, 40)
+							local dot = new("Frame", {BackgroundColor3 = WHITE, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.42, 0.36), Size = UDim2.fromScale(0.42, 0.36), ZIndex = 4}, core)
+							AV.corner(dot, 40)
+							bulbs[#bulbs + 1] = {g = g, d = dot, c = core, col = col, i = serial, y = -(part.Position.Y + at.Y - char:GetPivot().Position.Y)}
+						end
 					end
-					limbs[#limbs + 1] = {part = part, root = AV.glue(folder, ps, os)}
+					limbs[#limbs + 1] = {part = part, hub = hub}
 				end
 			end
 			if v.Glow and limbs[1] then
-				GarMod.lamp = new("PointLight", {Color = C[1]:Lerp(WHITE, 0.2), Range = 12, Brightness = 0.9}, limbs[1].root)
+				new("PointLight", {Color = C[1]:Lerp(WHITE, 0.15), Range = 11, Brightness = 0.8}, limbs[1].hub)
+				-- редкие искорки вокруг
+				local air = fxPart(folder, {Transparency = 1, Size = V3(3, 5, 3)})
+				skin(new("ParticleEmitter", {Rate = 7 * perf.lite(0.4), Lifetime = NR(0.5, 1.1), Speed = NR(0, 0.3), Size = ns(0, 0, 0.4, 0.3 * z, 1, 0), Color = cs(C[1]:Lerp(WHITE, 0.5), C[2]), LightEmission = 1, LightInfluence = 0, Brightness = 3}, air), "glint")
+				limbs[#limbs + 1] = {part = char:FindFirstChild("HumanoidRootPart") or limbs[1].part, hub = air}
 			end
 		end
 		GarMod = Module({
@@ -46672,6 +47252,7 @@ do
 			cat = "Effects",
 			settings = {
 				{type = "list", name = "Lights", options = LIGHT_NAMES, default = 2},
+				{type = "list", name = "Mode", options = {"Wave", "Twinkle", "Chase", "Steady"}, default = 1}, -- как мигают огоньки
 				{type = "slider", name = "Bulb Size", min = 0.5, max = 2.5, step = 0.1, default = 1},
 				{type = "slider", name = "Speed", min = 0.2, max = 4, step = 0.1, default = 1.2},
 				{type = "toggle", name = "Glow", default = true},
@@ -46700,28 +47281,30 @@ do
 					t += dt
 					local list, cfs = {}, {}
 					for i, l in ipairs(limbs) do
-						list[i], cfs[i] = l.root, l.part.CFrame
+						list[i], cfs[i] = l.hub, l.part.CFrame
 					end
 					workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
 					acc += dt
-					if acc < 0.06 then
+					if acc < 0.045 then
 						return
 					end
 					acc = 0
+					local sp, mode = GarMod.v.Speed, GarMod.v.Mode
 					for _, b in ipairs(bulbs) do
-						local k = math.floor(wave(t, b.i, GarMod.v.Speed) * 12 + 0.5)
+						local k = mode == 1 and 0.42 + 0.58 * math.max(0, math.sin(t * sp * 2.2 - b.y * 1.15)) ^ 1.6
+							or mode == 2 and 0.35 + 0.65 * clamp(math.noise(t * sp * 1.4, b.i * 3.7) * 1.6 + 0.6, 0, 1)
+							or mode == 3 and 0.24 + 0.76 * math.max(0, 1 - ((t * sp * 7 - b.i) % 5) / 2.2) or 0.92
+						k = math.floor(k * 16 + 0.5) / 16
 						if b.k ~= k then
 							b.k = k
-							b.p.Color = b.c:Lerp(BLACK, 0.72 * (1 - k / 12))
-							if b.l then
-								b.l.ImageTransparency = 1 - 0.5 * k / 12
-							end
+							b.g.ImageTransparency, b.d.BackgroundTransparency = 1 - 0.8 * k, 0.75 - 0.6 * k
+							b.c.BackgroundColor3 = b.col:Lerp(BLACK, 0.55 * (1 - k)):Lerp(WHITE, 0.4 * k)
 						end
 					end
 				end, true)
 			end,
 			onChange = function(name)
-				if name ~= "Speed" then
+				if name ~= "Speed" and name ~= "Mode" then
 					GarMod.stale = true
 				end
 			end,
@@ -46979,10 +47562,20 @@ do
 		})
 	end
 
-	-- WORLD: SANTA SLEIGH. Упряжка летит кругом над картой: ноги скачут, бубенцы звенят, за полозьями тянется золотая пыль
+	-- WORLD: SANTA SLEIGH. Упряжка летит кругом над картой. Олени скачут настоящим галопом: шестнадцать кадров, посчитанных в 3D
+	-- с мехом и рогами, Санта в санях машет рукой, мешок полон подарков. За полозьями тянется золотая пыль
 	do
 		local SantaMod
 		local loop, folder, team = Loop(), nil, nil
+		-- картинка летит боком к зрителю. px и py - точка на картинке в долях от её половины: туда вешаем огни и поводья
+		local function sprite(name, h, light)
+			local p, f, sg = plate(folder, h, h, 512, 512)
+			sg.LightInfluence, sg.Brightness = light, 1.1
+			local a = AV.vol.sheet(f, name)
+			return {p = p, h = h, s = a, w = a.l.ImageRectSize.X, pin = function(px, py)
+				return new("Attachment", {Position = V3(-px * h / 2, py * h / 2, -0.06)}, p)
+			end}
+		end
 		local function build()
 			if folder then
 				folder:Destroy()
@@ -46990,109 +47583,42 @@ do
 			folder, team = fxFolder("Santa"), {deer = {}, reins = {}}
 			local v = SantaMod.v
 			local z = v.Size
-			local function maker()
-				local ps, os = {}, {}
-				return function(kind, size, cf, col, mat, tr, refl)
-					local p = solid(folder, kind, size * z, col, mat, tr, refl)
-					ps[#ps + 1], os[#os + 1] = p, CF(cf.Position * z) * cf.Rotation
-					return p
-				end, function()
-					return AV.glue(folder, ps, os)
-				end
-			end
-			local up = A(0, 0, math.pi / 2)
-			local FUR, DARK, PALE, GOLD, RED = RGB(128, 86, 54), RGB(84, 54, 36), RGB(206, 178, 144), RGB(226, 178, 78), RGB(186, 24, 34)
-			for i = 1, math.floor(v.Reindeer / 2) do
-				for s = -1, 1, 2 do
-					local add, done = maker()
-					add("ball", V3(0.86, 0.92, 2.1), CF(0, 0, 0), FUR, S.Fabric)
-					add("ball", V3(0.74, 0.74, 1.1), CF(0, -0.12, -0.55), FUR, S.Fabric)
-					add("ball", V3(0.6, 0.5, 1.2), CF(0, -0.26, 0.1), PALE, S.Fabric)
-					add("ball", V3(0.4, 0.42, 1.15), CF(0, 0.5, -1.2) * A(0.9, 0, 0), FUR, S.Fabric)
-					add("ball", V3(0.46, 0.4, 0.36), CF(0, 0.2, -1.05), PALE, S.Fabric)
-					add("ball", V3(0.42, 0.44, 0.66), CF(0, 0.98, -1.66) * A(-0.25, 0, 0), FUR, S.Fabric)
-					add("ball", V3(0.3, 0.28, 0.42), CF(0, 0.88, -1.98), PALE, S.Fabric)
-					local nose = i == math.floor(v.Reindeer / 2) and s == 1
-					local n = add("ball", V3(0.17, 0.16, 0.15) * (nose and 1.35 or 1), CF(0, 0.92, -2.2), nose and RGB(255, 40, 40) or RGB(30, 22, 20), nose and S.Neon or S.SmoothPlastic)
-					if nose then
-						team.nose = halo(n, 2.4 * z, RGB(255, 50, 40), 0.4)
-					end
-					add("ball", V3(0.2, 0.26, 0.24), CF(0, 0.22, 1.06) * A(-0.6, 0, 0), PALE, S.Fabric)
-					add("cyl", V3(0.12, 0.98, 1), CF(0, 0, -0.62) * A(0, math.pi / 2, 0), RED, S.Leather or S.Fabric)
-					add("ball", V3(0.14, 0.14, 0.14), CF(0, -0.42, -0.95), GOLD, S.Metal, 0, 0.2)
-					for x = -1, 1, 2 do
-						add("ball", V3(0.07, 0.09, 0.05), CF(x * 0.18, 1.05, -1.82), RGB(16, 12, 12), S.SmoothPlastic, 0, 0.2)
-						add("ball", V3(0.3, 0.13, 0.12), CF(x * 0.3, 1.14, -1.45) * A(0, x * 0.3, x * 0.4), FUR, S.Fabric)
-						-- рога: основная ветвь и два отростка
-						for j, h in ipairs({{V3(0.12, 1.16, -1.5), V3(0.34, 1.7, -1.3)}, {V3(0.34, 1.7, -1.3), V3(0.46, 2.14, -1.5)}, {V3(0.27, 1.52, -1.36), V3(0.4, 1.74, -1.72)}, {V3(0.36, 1.78, -1.34), V3(0.6, 1.98, -1.12)}}) do
-							local a, b = h[1] * V3(x, 1, 1), h[2] * V3(x, 1, 1)
-							add("cyl", V3((b - a).Magnitude * 1.1, 0.085 - j * 0.008, 0.085 - j * 0.008), CFrame.lookAt((a + b) / 2, b) * A(0, math.pi / 2, 0), PALE, S.Wood)
-						end
-					end
-					local d = {root = done(), legs = {}, row = i, side = s, ph = i * 0.9 + s * 0.35}
-					for j, at in ipairs({V3(-0.26, -0.28, -0.72), V3(0.26, -0.28, -0.72), V3(-0.26, -0.24, 0.74), V3(0.26, -0.24, 0.74)}) do
-						d.legs[j] = {at = at, back = j > 2, off = ({0, 0.5, 2.7, 3.2})[j], a = solid(folder, "ball", V3(0.26, 0.86, 0.3) * z, FUR, S.Fabric), b = solid(folder, "ball", V3(0.15, 0.86, 0.16) * z, DARK, S.Fabric)}
-					end
+			local rows = math.floor(v.Reindeer / 2)
+			team.sled = sprite("x_sled", 5.4 * z, 0.45)
+			local hand = team.sled.pin(0.52, 0.16)
+			for i = 1, rows do
+				for side = -1, 1, 2 do
+					local d = sprite("x_deer", 4.1 * z, 0.45)
+					d.row, d.side, d.ph = i, side, i * 5 + (side > 0 and 7 or 0) + rnd(-1, 1)
 					team.deer[#team.deer + 1] = d
+					-- поводья: от сбруи к рукам Санты, провисают
+					local a = d.pin(0.08, 0.02)
+					team.reins[#team.reins + 1] = new("Beam", {Attachment0 = a, Attachment1 = hand, FaceCamera = true, Segments = 8, Width0 = 0.055 * z, Width1 = 0.055 * z, Color = cs(RGB(150, 40, 34), RGB(206, 150, 70)), LightInfluence = 0.6, Transparency = ns(0.1)}, d.p)
+					if i == rows and side == 1 then
+						-- красный нос у ведущего
+						local nose = d.pin(0.80, 0.13)
+						local b = new("BillboardGui", {Adornee = nose, Size = UDim2.fromScale(1.5 * z, 1.5 * z), LightInfluence = 0, Brightness = 2.4, MaxDistance = 1500, StudsOffset = V3(0, 0, 0.3)}, nose)
+						team.nose = skin(photo(b, nil, {ImageColor3 = RGB(255, 40, 32), ImageTransparency = 0.25}), "glow")
+						skin(photo(b, nil, {ImageColor3 = RGB(255, 150, 130), Size = UDim2.fromScale(0.3, 0.3), ZIndex = 2}), "glow")
+						new("PointLight", {Color = RGB(255, 60, 50), Range = 8 * z, Brightness = 1.6}, d.p)
+					end
 				end
 			end
-			-- сани
-			local add, done = maker()
-			add("box", V3(1.7, 0.5, 2.5), CF(0, 0, 0), RED, S.SmoothPlastic, 0, 0.08)
-			add("ball", V3(1.8, 1.1, 2.9), CF(0, 0.05, 0), RED, S.SmoothPlastic, 0, 0.08)
-			for x = -1, 1, 2 do
-				add("ball", V3(0.16, 1.3, 1.7), CF(x * 0.84, 0.55, 0.65) * A(0.25, 0, 0), RED, S.SmoothPlastic, 0, 0.08)
-				add("ball", V3(0.13, 0.9, 1.3), CF(x * 0.82, 0.3, -0.7) * A(-0.3, 0, 0), RED, S.SmoothPlastic, 0, 0.08)
-				add("cyl", V3(3.2, 0.1, 0.1), CF(x * 0.7, -0.95, 0.1) * A(0, math.pi / 2, 0), GOLD, S.Metal, 0, 0.2)
-				for j = 0, 5 do
-					local a = j / 5 * 3.9
-					local r = 0.44 - 0.045 * j
-					add("ball", V3(0.11, 0.11, 0.34), CF(x * 0.7, -0.51 - math.cos(a) * r, -1.5 - math.sin(a) * r) * A(a, 0, 0), GOLD, S.Metal, 0, 0.2)
-				end
-				for j = -1, 1, 2 do
-					add("cyl", V3(0.75, 0.08, 0.08), CF(x * 0.74, -0.62, j * 0.75) * up, GOLD, S.Metal, 0, 0.2)
-				end
-				add("cyl", V3(1.8, 0.1, 0.1), CF(x * 0.86, 0.95, 0.75) * A(0, math.pi / 2, 0) * A(0, 0, -0.3 * 1), GOLD, S.Metal, 0, 0.2)
-			end
-			add("ball", V3(1.75, 1.8, 0.36), CF(0, 0.95, 1.3) * A(0.22, 0, 0), RED, S.SmoothPlastic, 0, 0.08)
-			add("ball", V3(1.5, 0.3, 0.8), CF(0, 0.45, 0.5), RGB(96, 58, 36), S.Fabric)
-			-- мешок с подарками
-			add("ball", V3(1.5, 1.6, 1.25), CF(0, 1.15, 1.95), RGB(134, 92, 56), S.Fabric)
-			for j, c in ipairs({RGB(40, 130, 74), RGB(52, 96, 196), RGB(226, 178, 78)}) do
-				add("box", V3(0.5, 0.5, 0.5), CF((j - 2) * 0.42, 1.98 + (j == 2 and 0.16 or 0), 1.9) * A(0.3 * j, 0.5 * j, 0.2), c, S.SmoothPlastic, 0, 0.06)
-			end
-			-- Санта
-			add("ball", V3(1.12, 1.25, 1), CF(0, 1.1, 0.42), RED, S.Fabric)
-			add("cyl", V3(0.14, 1.12, 1), CF(0, 0.92, 0.42) * up, RGB(26, 22, 22), S.SmoothPlastic)
-			add("box", V3(0.22, 0.16, 0.06), CF(0, 0.92, -0.08), GOLD, S.Metal, 0, 0.2)
-			add("ball", V3(0.6, 0.6, 0.58), CF(0, 1.95, 0.36), RGB(240, 190, 160), S.SmoothPlastic)
-			add("ball", V3(0.62, 0.62, 0.42), CF(0, 1.72, 0.12), RGB(250, 250, 252), S.Fabric)
-			add("ball", V3(0.14, 0.13, 0.13), CF(0, 1.96, 0.04), RGB(236, 150, 130), S.SmoothPlastic)
-			for x = -1, 1, 2 do
-				add("ball", V3(0.07, 0.08, 0.05), CF(x * 0.13, 2.06, 0.09), RGB(20, 16, 16), S.SmoothPlastic)
-				add("ball", V3(0.36, 0.36, 0.95), CF(x * 0.55, 1.3, 0.0) * A(-0.35, x * 0.35, 0), RED, S.Fabric)
-				add("ball", V3(0.26, 0.24, 0.26), CF(x * 0.42, 1.48, -0.44), RGB(30, 24, 24), S.SmoothPlastic)
-			end
-			add("ball", V3(0.74, 0.2, 0.72), CF(0, 2.17, 0.38), RGB(250, 250, 252), S.Fabric)
-			for j = 0, 4 do
-				add("ball", V3(0.6 - 0.1 * j, 0.36, 0.58 - 0.1 * j), CF(0, 2.3 + 0.15 * j - 0.02 * j * j, 0.4 + 0.035 * j * j), RED, S.Fabric)
-			end
-			add("ball", V3(0.22, 0.22, 0.22), CF(0, 2.6, 1.1), RGB(250, 250, 252), S.Fabric)
-			team.sled = done()
+			local lamp = team.sled.pin(0.79, 0.38)
+			local lb = new("BillboardGui", {Adornee = lamp, Size = UDim2.fromScale(2.6 * z, 2.6 * z), LightInfluence = 0, Brightness = 2, MaxDistance = 1500, StudsOffset = V3(0, 0, 0.3)}, lamp)
+			team.lamp = skin(photo(lb, nil, {ImageColor3 = RGB(255, 200, 110), ImageTransparency = 0.35}), "glow")
+			new("PointLight", {Color = RGB(255, 214, 150), Range = 22 * z, Brightness = 1.4}, team.sled.p)
 			for x = -1, 1, 2 do
 				local tail = fxPart(folder, {Transparency = 1, Size = V3(0.2, 0.2, 1.6) * z})
 				skin(new("ParticleEmitter", {Rate = 46 * perf.lite(0.4) * v.Trail, Lifetime = NR(1.6, 4.4), Speed = NR(0.2, 2.4), SpreadAngle = V2(180, 180), Drag = 1, Acceleration = V3(0, -1.3, 0), Rotation = NR(0, 360), Size = ns(0, 0.5 * z, 0.3, 0.32 * z, 1, 0), Transparency = ns(0, 0, 0.7, 0.3, 1, 1), Color = cs(RGB(255, 244, 206), RGB(255, 190, 90)), LightEmission = 1, LightInfluence = 0, Brightness = 2.4}, tail), "glint")
 				skin(new("ParticleEmitter", {Rate = 14 * perf.lite(0.4) * v.Trail, Lifetime = NR(1.2, 2.6), Speed = NR(0, 0.8), SpreadAngle = V2(180, 180), Size = ns(0, 1.5 * z, 1, 3.2 * z), Transparency = ns(0, 0.86, 1, 1), Color = cs(RGB(255, 210, 130), RGB(255, 150, 90)), LightEmission = 1, LightInfluence = 0}, tail), "glow")
 				team["tail" .. x] = tail
 			end
-			new("PointLight", {Color = RGB(255, 214, 150), Range = 22 * z, Brightness = 1.4}, team.sled)
-			-- поводья
-			for i, d in ipairs(team.deer) do
-				local a0, a1 = new("Attachment", {Position = V3(0, 0.45, -0.75) * z}, d.root), new("Attachment", {Position = V3(d.side * 0.3, 1.45, -0.5) * z}, team.sled)
-				team.reins[i] = new("Beam", {Attachment0 = a0, Attachment1 = a1, Width0 = 0.07 * z, Width1 = 0.07 * z, FaceCamera = true, Color = cs(GOLD), LightEmission = 0.2, LightInfluence = 0.8, Transparency = ns(0), CurveSize0 = -0.6 * z, CurveSize1 = 0.5 * z, Segments = 8}, folder)
-			end
+			-- светящаяся лента за полозьями
+			local a0, a1 = new("Attachment", {Position = V3(0, 0.22 * z, 0)}, team["tail1"]), new("Attachment", {Position = V3(0, -0.22 * z, 0)}, team["tail1"])
+			skin(new("Trail", {Attachment0 = a0, Attachment1 = a1, Lifetime = 1.6 * math.max(0.2, v.Trail), FaceCamera = true, LightEmission = 1, LightInfluence = 0, Brightness = 2, Enabled = v.Trail > 0, Color = cs(RGB(255, 236, 180), RGB(255, 170, 70)), Transparency = ns(0, 0.35, 1, 1), WidthScale = ns(0, 1, 1, 0.2)}, team["tail1"]), "band")
 			if v.Sound > 0 then
-				loopSound("n26_bells", team.sled, v.Sound, {RollOffMinDistance = 60, RollOffMaxDistance = 700})
+				loopSound("n26_bells", team.sled.p, v.Sound, {RollOffMinDistance = 60, RollOffMaxDistance = 700})
 			end
 		end
 		SantaMod = Module({
@@ -47117,12 +47643,12 @@ do
 					return
 				end
 				build()
-				local cam = workspace.CurrentCamera
-				local lv = cam and cam.CFrame.LookVector or V3(0, 0, -1)
+				local cam0 = workspace.CurrentCamera
+				local lv = cam0 and cam0.CFrame.LookVector or V3(0, 0, -1)
 				local s, t, mid = math.atan2(lv.X, -lv.Z) - 0.9, 0, nil
 				loop.on(function(dt)
-					local root = rootOf()
-					if not root then
+					local root, cam = rootOf(), workspace.CurrentCamera
+					if not root or not cam then
 						return
 					end
 					if SantaMod.stale then
@@ -47135,42 +47661,66 @@ do
 					local z, R = v.Size, v.Distance
 					s += dt * v.Speed * 15 / R
 					mid = mid and mid:Lerp(root.Position, ease(dt, 0.5)) or root.Position
+					local eye = cam.CFrame.Position
 					-- точка дуги: круг, который плавно поднимается и опускается
 					local function on_(a)
 						return mid + V3(math.sin(a) * R, v.Height + 5 * math.sin(a * 2 + 0.6) * (v.Height / 48), -math.cos(a) * R)
-					end
-					local function pose(back)
-						local a = s - back * z / R
-						local p, n = on_(a), on_(a + 0.02)
-						return CFrame.lookAt(p, n) * A(0, 0, -0.16)
 					end
 					local list, cfs = {}, {}
 					local function go(p, cf)
 						list[#list + 1], cfs[#cfs + 1] = p, cf
 					end
+					-- back - на сколько позади головы упряжки. Картинка стоит вдоль пути и смотрит на зрителя
+					local function pose(q, back, up, lean, deep)
+						local a = s - back * z / R
+						local p, n = on_(a), on_(a + 0.02)
+						local t_ = (n - p).Unit
+						local f = (eye - p).Unit
+						t_ = (t_ - f * t_:Dot(f))
+						t_ = t_.Magnitude > 0.05 and t_.Unit or cam.CFrame.RightVector
+						local upv = f:Cross(t_)
+						local flip = upv.Y < 0
+						if flip then
+							t_, upv = -t_, -upv
+						end
+						if q.flip ~= flip then
+							q.flip = flip
+						end
+						q.s.l.ImageRectSize = V2(flip and -q.w or q.w, q.w)
+						q.s.l.ImageRectOffset = q.s.l.ImageRectOffset
+						local cf = CFrame.fromMatrix(p + V3(0, up * z, 0) - f * (deep or 0) * z, -t_, upv) * A(0, 0, (flip and 1 or -1) * lean)
+						go(q.p, cf)
+						return cf
+					end
 					local rows = #team.deer / 2
 					for _, d in ipairs(team.deer) do
-						local g = t * 7.4 * (0.75 + 0.25 * v.Speed) + d.ph
-						local cf = pose((rows - d.row) * 3.5) * CF(d.side * 0.95 * z, (0.18 * math.sin(g) + 0.05 * math.sin(t + d.ph)) * z, 0) * A(0.09 * math.cos(g), 0, 0)
-						go(d.root, cf)
-						for _, l in ipairs(d.legs) do
-							-- галоп: передние выбрасываются вперёд, задние толкают назад, колени сгибаются
-							local w = g + l.off
-							local hip = 0.75 * math.sin(w) + (l.back and -0.1 or 0.25)
-							local knee = l.back and 0.35 + 0.6 * math.max(0, math.cos(w)) or -(0.3 + 0.85 * math.max(0, math.cos(w)))
-							local h = cf * CF(l.at * z) * A(hip, 0, 0)
-							go(l.a, h * CF(0, -0.32 * z, 0))
-							go(l.b, h * CF(0, -0.66 * z, 0) * A(knee, 0, 0) * CF(0, -0.34 * z, 0))
+						local g = t * 13 * (0.7 + 0.3 * v.Speed) + d.ph
+						local fr = math.floor(g) % 16
+						local w = g / 16 * TAU
+						d.s.last = -1
+						d.s.set(fr)
+						if d.flip then
+							d.s.l.ImageRectOffset += V2(d.w, 0)
 						end
+						-- дальний из пары чуть выше и впереди, оба дышат в такт скачку
+						pose(d, (rows - d.row) * 3.3 + (d.side > 0 and 0 or -0.75), 0.16 * math.sin(w) + (d.side > 0 and 0 or 0.42), 0.05 * math.cos(w), d.side > 0 and -0.5 or 0.5)
 					end
-					local sled = pose(rows * 3.5 + 1.2) * CF(0, -0.35 * z + 0.12 * z * math.sin(t * 1.9), 0) * A(0.04 * math.sin(t * 1.4), 0, 0.03 * math.sin(t * 1.1))
-					go(team.sled, sled)
+					local sl = team.sled
+					local wave_ = (t * 1.6) % 4
+					sl.s.last = -1
+					sl.s.set(wave_)
+					if sl.flip then
+						sl.s.l.ImageRectOffset += V2(sl.w, 0)
+					end
+					local cf = pose(sl, rows * 3.3 + 1.5, -0.15 + 0.13 * math.sin(t * 1.9), 0.035 * math.sin(t * 1.4), 0)
+					local dir = sl.flip and 1 or -1
 					for x = -1, 1, 2 do
-						go(team["tail" .. x], sled * CF(x * 0.7 * z, -0.95 * z, 1.4 * z))
+						go(team["tail" .. x], cf * CF(-dir * -0.62 * sl.h / 2, (-0.72 - 0.06 * x) * sl.h / 2, 0.1 * x))
 					end
 					if team.nose then
-						team.nose.ImageTransparency = 0.45 + 0.12 * math.sin(t * 3)
+						team.nose.ImageTransparency = 0.3 + 0.18 * math.sin(t * 3)
 					end
+					team.lamp.ImageTransparency = 0.38 + 0.06 * math.sin(t * 9) * math.sin(t * 5.3)
 					workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
 				end, true)
 			end,
@@ -48585,6 +49135,32 @@ do
 				mouse = nil
 			end
 		end
+		-- подсказка, как выйти: видна первые секунды и появляется снова, если нажать Esc или Tab. В съёмку потом не попадает
+		local tip
+		local function hint(sec)
+			if tip then
+				tip:Destroy()
+			end
+			local g_ = AV.topScreen("AreVisualsVideoTip", 70)
+			tip = g_
+			local k = CamMod.v.Key
+			local card_ = new("CanvasGroup", {AnchorPoint = V2(0.5, 1), Position = UDim2.new(0.5, 0, 1, -40), Size = UDim2.fromOffset(IS_PHONE and 300 or 380, 58), BackgroundColor3 = RGB(12, 14, 22), BackgroundTransparency = 0.12, BorderSizePixel = 0, GroupTransparency = 1}, g_)
+			AV.corner(card_, 16)
+			AV.text(card_, T("Режим съёмки включён", "Video mode is on"), 15, {Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, 0, 0, 18), TextXAlignment = Enum.TextXAlignment.Center, FontFace = FONT_BOLD, TextColor3 = WHITE})
+			AV.text(card_, IS_PHONE and T("Коснись три раза подряд, чтобы вернуть экран", "Tap three times to bring the screen back") or T("Выйти: клавиша ", "Exit: key ") .. (k ~= "" and k or "Esc") .. T(" или открой меню", " or open the menu"), 13, {Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 0, 17), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = RGB(190, 198, 214)})
+			tw(card_, 0.2, {GroupTransparency = 0})
+			task.delay(sec, function()
+				if tip == g_ then
+					tw(card_, 0.35, {GroupTransparency = 1})
+					task.delay(0.4, function()
+						if tip == g_ then
+							tip = nil
+						end
+						g_:Destroy()
+					end)
+				end
+			end)
+		end
 		local function go()
 			local v = CamMod.v
 			round += 1
@@ -48617,6 +49193,17 @@ do
 				mouse = UIS.MouseIconEnabled
 				UIS.MouseIconEnabled = false
 			end
+			hint(4.5)
+			-- открыл меню - значит, хочешь выйти
+			task.spawn(function()
+				task.wait(1)
+				while round == my and CamMod.live and not AV.gone do
+					if AV.menu and AV.menu.isOpen and AV.menu.isOpen() then
+						return setEnabled(CamMod, false)
+					end
+					task.wait(0.2)
+				end
+			end)
 			local after = v["Come Back After"]
 			if after <= 0 and IS_PHONE then
 				after = 30 -- на телефоне клавиши нет, поэтому сами возвращаем через полминуты
@@ -48641,6 +49228,10 @@ do
 			},
 			onToggle = function(on)
 				back()
+				if tip then
+					tip:Destroy()
+					tip = nil
+				end
 				if on then
 					go()
 				end
@@ -48655,6 +49246,19 @@ do
 		AV.on(UIS.InputBegan, function(i, typing)
 			if not typing and not AV.binding and CamMod.v.Key ~= "" and i.KeyCode.Name == CamMod.v.Key and (CamMod.live or CamMod.used) then
 				setEnabled(CamMod, not CamMod.live)
+			end
+			if CamMod.live and (i.KeyCode == Enum.KeyCode.Escape or i.KeyCode == Enum.KeyCode.Tab) then
+				hint(3)
+			end
+			if CamMod.live and i.UserInputType == Enum.UserInputType.Touch then
+				-- три касания подряд возвращают экран
+				local now_ = os.clock()
+				CamMod.taps = now_ - (CamMod.tapAt or 0) < 0.45 and (CamMod.taps or 1) + 1 or 1
+				CamMod.tapAt = now_
+				if CamMod.taps >= 3 then
+					CamMod.taps = 0
+					setEnabled(CamMod, false)
+				end
 			end
 			if CamMod.live then
 				CamMod.used = true -- клавиша работает, если функцию хоть раз включали: иначе H мешала бы в игре
@@ -48718,7 +49322,7 @@ do
 		local soft = AV.Puppet()
 		AV.on(game:GetService("RunService").Stepped, function(time, dt)
 			soft.time = time
-			if limb.c and limb.c.Parent and not AV.moon and not AV.emoting then
+			if limb.c and limb.c.Parent and not AV.sliding and not AV.emoting then
 				local v = limb.soft or 0
 				if v > 0 or limb.look then
 					soft.bind(limb.c, limb.hum)
@@ -48735,36 +49339,75 @@ do
 			end
 		end)
 		local RSV, HOOK = game:GetService("RunService"), "AreVisualsSoftBody"
-		local DbdMod
+		-- РАЗВОРОТ. Раньше игра поворачивала персонажа рывком, а мы выравнивали картинку и опаздывали на кадр: он дрожал, и нимб не успевал.
+		-- Теперь самого персонажа плавно поворачивает физика Roblox, поэтому всё, что на нём надето, едет вместе с ним
+		local turn = {}
+		local function letGo()
+			if turn.a then
+				turn.a:Destroy()
+				turn.at:Destroy()
+				if turn.hum.Parent and turn.mine then
+					turn.hum.AutoRotate = true
+				end
+			end
+			turn = {hard = turn.hard}
+		end
+		local function steer(hum, root, yaw, dt)
+			if turn.root ~= root then
+				letGo()
+				turn.root, turn.hum, turn.mine, turn.bad = root, hum, hum.AutoRotate, 0
+				turn.at = new("Attachment", {Name = "AreVisualsTurn"}, root)
+				turn.a = new("AlignOrientation", {Name = "AreVisualsTurn", Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = turn.at, MaxTorque = 1e7, Responsiveness = 90, RigidityEnabled = false, CFrame = A(0, yaw, 0)}, root)
+			end
+			hum.AutoRotate = false
+			turn.a.CFrame = A(0, yaw, 0)
+			-- если физика в этой игре поворачивать не даёт, поворачиваем сами
+			local look = root.CFrame.LookVector
+			local err = math.abs((math.atan2(-look.X, -look.Z) - yaw + math.pi) % TAU - math.pi)
+			turn.bad = err > 0.5 and turn.bad + dt or 0
+			if turn.bad > 0.3 then
+				turn.hard = true
+			end
+			if turn.hard then
+				root.CFrame = CF(root.Position) * A(0, yaw, 0)
+			end
+		end
 		local function halt()
 			pcall(RSV.UnbindFromRenderStep, RSV, HOOK)
+			letGo()
 			free()
 			limb.c = nil
 		end
-		-- ТЕЛО С ВЕСОМ. get() отдаёт настройки: одно и то же движение у Smooth Run и у DBD Movement, но с разным характером
+		local GS
+		pcall(function()
+			GS = UserSettings():GetService("UserGameSettings")
+		end)
+		-- включён ли захват камеры: тогда персонаж должен смотреть туда же, куда камера, и мы не мешаем
+		local function shift()
+			local ok, on = pcall(function()
+				return GS.RotationType == Enum.RotationType.CameraRelative
+			end)
+			return ok and on
+		end
 		local function engine(get)
 			halt()
-			local body, joint, yaw, spin = nil, nil, nil, 0
-			local gap, flow, was, acc, push, drag, glance = Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero, 0
-			local old, roll, tip, k, err_ = nil, 0, 0, 0, 0
-			limb = {k = 0, air = false, go = false}
+			local body, joint, yaw, spin, goal = nil, nil, nil, 0, nil
+			local gap, flow, was, acc, push = Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero
+			local old, roll, tip, k, glance = nil, 0, 0, 0, 0
+			limb.k, limb.air, limb.go = 0, false, false
 			RSV:BindToRenderStep(HOOK, Enum.RenderPriority.Camera.Value - 2, function(dt)
 				local c, hum, root = charOf()
-				if not hum then
+				local cam = workspace.CurrentCamera
+				if not hum or not cam then
 					return
 				end
-				if AV.moon then
-					-- тело сейчас ведёт Moonwalk
-					body, joint = nil, nil
-					if lens.hum then
-						if (lens.hum.CameraOffset - lens.now).Magnitude < 0.01 then
-							lens.hum.CameraOffset = lens.was
-						end
-						lens = {}
-					end
-					return
+				-- персонажа сейчас крутит другая функция
+				local busy
+				for _, n in ipairs({"Moonwalk", "Ballerina"}) do
+					busy = busy or AV.mods[n] and AV.mods[n].live
 				end
 				if c ~= body or not joint or not joint.Parent then
+					letGo()
 					free()
 					body, joint, yaw, old = c, jointOf(c), nil, nil
 					if not joint then
@@ -48780,12 +49423,11 @@ do
 				local at = root.Position
 				local step_ = old and at - old or Vector3.zero
 				old = at
-				local ok = not hum.Sit and not hum.PlatformStand and not root.Anchored and hum.Health > 0 and flat(step_).Magnitude < 3 and not AV.sliding
+				local ok = not hum.Sit and not hum.PlatformStand and not root.Anchored and hum.Health > 0 and flat(step_).Magnitude < 3 and not busy and not AV.emoting
 				k += ((ok and 1 or 0) - k) * ease(dt, 7)
-				-- путь: плавная скорость догоняет настоящую, разница копится в сдвиг и сама возвращается к нулю
+				-- скорость догоняет настоящую пружиной: по ней едет камера и считается наклон
 				local raw = flat(step_) / dt
-				-- скорость догоняет настоящую пружиной: разгон и остановка идут дугой, как у тяжёлого тела
-				local rate = 21 - 14 * v.Softness
+				local rate = 17 - 12 * v.Softness
 				for _ = 1, 2 do
 					local h = dt / 2
 					push += ((raw - flow) * rate * rate - push * 2 * rate) * h
@@ -48793,56 +49435,58 @@ do
 				end
 				gap = gap + (flow - raw) * dt
 				gap -= gap * ease(dt, ok and 1.5 or 9)
-				if gap.Magnitude > 2.3 then
-					gap = gap.Unit * 2.3
+				if gap.Magnitude > 2.4 then
+					gap = gap.Unit * 2.4
 				end
-				acc = acc:Lerp((flow - was) / dt, ease(dt, 7))
+				acc = acc:Lerp((flow - was) / dt, ease(dt, 6))
+				was = flow
+				-- поворот
+				local look = root.CFrame.LookVector
+				local now = math.atan2(-look.X, -look.Z)
+				local md = hum.MoveDirection
+				local locked = shift() or (cam.CFrame.Position - at).Magnitude < 2.2
+				local err = 0
+				if ok and not locked and hum:GetState() ~= Enum.HumanoidStateType.Climbing then
+					if not yaw then
+						yaw, spin, goal = now, 0, now
+					end
+					if md.Magnitude > 0.05 then
+						goal = math.atan2(-md.X, -md.Z)
+					end
+					err = (goal - yaw + math.pi) % TAU - math.pi
+					local w = 21 - 14.5 * v["Soft Turn"]
+					for _ = 1, 2 do
+						local h = dt / 2
+						spin += (err * w * w - 2 * w * spin) * h
+						yaw += spin * h
+						err -= spin * h
+					end
+					steer(hum, root, yaw, dt)
+				else
+					letGo()
+					yaw = nil
+				end
 				-- сменилось движение: побежал, встал, свернул, приземлился. На это время суставы становятся мягче
 				local air = hum.FloorMaterial == S.Air
-				local go = hum.MoveDirection.Magnitude > 0.05
+				local go = md.Magnitude > 0.05
 				if air ~= limb.air or go ~= limb.go then
 					limb.air, limb.go, limb.k = air, go, 1
 				end
-				limb.k = math.max(limb.k * math.exp(-dt * 3.2), clamp(math.abs(err_) * 0.5, 0, 0.7))
+				limb.k = math.max(limb.k * math.exp(-dt * 3), clamp(math.abs(err) * 0.5, 0, 0.7))
 				limb.c, limb.hum, limb.soft = c, hum, v["Soft Limbs"]
-				was = flow
-				-- поворот: видимое тело догоняет настоящее пружиной без перелёта
-				local look = root.CFrame.LookVector
-				local now = math.atan2(-look.X, -look.Z)
-				yaw = yaw or now
-				local w = 26 - 18.5 * v["Soft Turn"]
-				local err = (now - yaw + math.pi) % TAU - math.pi
-				for _ = 1, 2 do
-					local h = dt / 2
-					spin += (err * w * w - 2 * w * spin) * h
-					yaw += spin * h
-					err -= spin * h
-				end
-				err_ = err
-				if math.abs(err) > 2.4 or not ok then
-					yaw, spin = now - err * 0.8, spin * 0.5
-				end
 				-- наклон в поворот, на разгоне и торможении
-				local cf = CFrame.Angles(0, yaw, 0)
-				local lean = v.Lean * (AV.mods["Living Body"] and AV.mods["Living Body"].live and 0.4 or 1)
-				roll += (clamp(-acc:Dot(cf.RightVector) * 0.0032, -0.2, 0.2) * lean - roll) * ease(dt, 9)
-				tip += (clamp(-acc:Dot(cf.LookVector) * 0.0022 - 0.0024 * flow.Magnitude, -0.17, 0.13) * lean - tip) * ease(dt, 9)
-				local shift = root.CFrame:VectorToObjectSpace(gap * k)
-				write(joint, CF(shift) * A(0, -err * k, 0) * CF(0, -2.6, 0) * A(tip * k, 0, roll * k) * CF(0, 2.6, 0) * home[joint])
-				-- камера едет за плавным телом. Считаем до камеры игры, в том же кадре: сдвиг не дрожит, когда тебя разворачивает
-				local cam = workspace.CurrentCamera
-				local far_ = cam and (cam.CFrame.Position - at).Magnitude > 3
+				local cf = root.CFrame
+				roll += (clamp(-acc:Dot(cf.RightVector) * 0.0034, -0.2, 0.2) * v.Lean - roll) * ease(dt, 6)
+				tip += (clamp(-acc:Dot(cf.LookVector) * 0.0022 - 0.0026 * math.min(30, flow.Magnitude), -0.17, 0.13) * v.Lean - tip) * ease(dt, 6)
+				write(joint, CF(0, -2.6, 0) * A(tip * k, 0, roll * k) * CF(0, 2.6, 0) * home[joint])
+				-- камера едет по сглаженному пути: персонаж мягко уходит вперёд и вбок, потом камера догоняет
+				local far_ = (cam.CFrame.Position - at).Magnitude > 3
 				if v["Soft Camera"] and far_ then
 					if lens.hum ~= hum then
 						lens = {hum = hum, was = hum.CameraOffset, now = hum.CameraOffset}
 					end
-					-- инерция камеры: разогнался - ушёл вперёд в кадре, свернул - уплыл вбок, потом камера догоняет
-					local lag = v.Lag or 0
-					drag = drag:Lerp(flow * -0.085 * lag, ease(dt, 3.4))
-					local side_ = v.Side and v.Side ~= 0 and V3(-cam.CFrame.LookVector.Z, 0, cam.CFrame.LookVector.X) * v.Side or Vector3.zero
-					local off = gap * k * (1 - 0.35 * lag) + drag * k + side_ * k
 					if (hum.CameraOffset - lens.now).Magnitude < 0.01 then
-						hum.CameraOffset = lens.was + root.CFrame:VectorToObjectSpace(off)
+						hum.CameraOffset = lens.was + root.CFrame:VectorToObjectSpace(gap * k)
 						lens.now = hum.CameraOffset
 					end
 				elseif lens.hum then
@@ -48853,56 +49497,31 @@ do
 				end
 				-- взгляд: голова и плечи поворачиваются туда, куда смотрит камера, а если назад - оглядывается через плечо
 				local want = 0
-				if v.Look and cam and ok then
+				if v["Look Around"] and ok then
 					local lv = cam.CFrame.LookVector
-					local d = (math.atan2(-lv.X, -lv.Z) - yaw + math.pi) % TAU - math.pi
-					want = math.abs(d) > 2.75 and 0 or clamp(d, -1.3, 1.3)
+					local d = (math.atan2(-lv.X, -lv.Z) - now + math.pi) % TAU - math.pi
+					want = math.abs(d) > 2.75 and 0 or clamp(d, -1.2, 1.2)
 				end
-				glance += (want - glance) * ease(dt, 5)
-				limb.look, limb.lead = v.Look and glance or 0, (v.Lean or 1) * k
+				glance += (want - glance) * ease(dt, 4)
+				limb.look = v["Look Around"] and glance or 0
 			end)
 		end
 		RunMod = Module({
 			name = "Smooth Run",
 			cat = "Movement",
-			group = "softbody",
 			settings = {
-				{type = "slider", name = "Softness", min = 0.1, max = 1, step = 0.05, default = 0.7}, -- насколько мягко тело и камера догоняют
-				{type = "slider", name = "Soft Turn", min = 0, max = 1, step = 0.05, default = 0.7}, -- как плавно разворачивается тело
-				{type = "slider", name = "Soft Limbs", min = 0, max = 1, step = 0.05, default = 0.7}, -- руки и ноги перетекают из шага в бег и в остановку, без щелчков
+				{type = "slider", name = "Softness", min = 0.1, max = 1, step = 0.05, default = 0.7}, -- насколько мягко камера догоняет
+				{type = "slider", name = "Soft Turn", min = 0, max = 1, step = 0.05, default = 0.65}, -- как плавно разворачивается персонаж
+				{type = "slider", name = "Soft Limbs", min = 0, max = 1, step = 0.05, default = 0.6}, -- руки и ноги перетекают из шага в бег и в остановку, без щелчков
 				{type = "slider", name = "Lean", min = 0, max = 2, step = 0.1, default = 1},
-				{type = "toggle", name = "Soft Camera", default = true}, -- камера тоже едет по плавному пути
+				{type = "toggle", name = "Look Around", default = true}, -- голова поворачивается туда, куда смотришь
+				{type = "toggle", name = "Soft Camera", default = true}, -- камера едет по плавному пути
 			},
 			onToggle = function(on)
 				halt()
 				if on then
 					engine(function()
 						return RunMod.v
-					end)
-				end
-			end,
-		})
-		-- MOVEMENT: DBD MOVEMENT. Бежишь как выживший: с весом, дугами, наклоном, с оглядкой через плечо и тяжёлой камерой за спиной
-		local mix = {["Soft Camera"] = true}
-		DbdMod = Module({
-			name = "DBD Movement",
-			cat = "Movement",
-			group = "softbody",
-			settings = {
-				{type = "slider", name = "Body Weight", min = 0, max = 1, step = 0.05, default = 0.7}, -- насколько тяжело тело разгоняется, тормозит и сворачивает
-				{type = "slider", name = "Camera Lag", min = 0, max = 1, step = 0.05, default = 0.55}, -- камера отстаёт и мягко догоняет
-				{type = "slider", name = "Body Lean", min = 0, max = 2, step = 0.1, default = 1.3}, -- наклон на бегу и в поворотах
-				{type = "toggle", name = "Look Around", default = true}, -- голова поворачивается туда, куда смотришь
-				{type = "slider", name = "Shoulder", min = -2, max = 2, step = 0.1, default = 0}, -- камера из-за плеча
-			},
-			onToggle = function(on)
-				halt()
-				if on then
-					engine(function()
-						local v = DbdMod.v
-						mix.Softness, mix["Soft Turn"], mix["Soft Limbs"] = 0.15 + 0.8 * v["Body Weight"], 0.1 + 0.85 * v["Body Weight"], 0.75
-						mix.Lean, mix.Lag, mix.Look, mix.Side = v["Body Lean"], v["Camera Lag"], v["Look Around"], v.Shoulder
-						return mix
 					end)
 				end
 			end,
@@ -49784,302 +50403,6 @@ do
 	end
 end
 
--- FUN: MOONWALK, как в DBD: бежишь как обычно, а тело едет спиной вперёд и плавно ходит вправо-влево.
--- Игра двигает персонажа сама, мы трогаем только сустав, на котором висит тело, и ноги с руками. Поэтому нет ни рывков, ни лишней скорости.
--- Путь тела - синус, поворот и наклон считаются из этого же пути, как у лыжника в слаломе: ничего не живёт само по себе
-do
-	local A, charOf = CFrame.Angles, AV.charOf
-	local MoonMod
-	local loop, puppet, J = Loop(), AV.Puppet(), AV.rootJoint
-	local home = {}
-	local sin, cos, rad = math.sin, math.cos, math.rad
-	local st -- всё, что помним, пока включено
-	local pose = {k = 0, f = 0, turn = 0, lean = 0, tap = 0, spin = 0}
-	local feel = RaycastParams.new()
-	feel.FilterType = Enum.RaycastFilterType.Exclude
-	pcall(function()
-		feel.RespectCanCollide = true
-	end)
-	local function free()
-		for j, cf in pairs(home) do
-			if j.Parent then
-				pcall(J.write, j, cf)
-			end
-			home[j], AV.baseC0[j] = nil, nil
-		end
-		if st and st.align then
-			st.align:Destroy()
-			st.at:Destroy()
-			if st.hum.Parent then
-				st.hum.AutoRotate = true
-			end
-		end
-		st, AV.moon, AV.sliding, pose.k = nil, nil, false, 0
-	end
-	local function wrap(a)
-		return (a + math.pi) % TAU - math.pi
-	end
-	-- пружина: v - скорость, w - жёсткость, z - затухание. Два шага на кадр, чтобы не разлеталась при просадке
-	local function spring(x, v, want, w, z, dt)
-		for _ = 1, 2 do
-			local h = dt / 2
-			v += ((want - x) * w * w - 2 * z * w * v) * h
-			x += v * h
-		end
-		return x, v
-	end
-	-- НОГИ. u - место в шаге от 0 до 1. Возвращает бедро, колено, стопу в градусах
-	local function glide(u)
-		-- лунная походка: одна нога прямая и едет назад всей стопой, вторая согнута и стоит на носке
-		if u < 0.5 then
-			local q = u * 2
-			local hip = 25 - 50 * q
-			return hip, -4, -hip + 4
-		end
-		local q = (u - 0.5) * 2
-		local up = sin(math.pi * math.min(1, q * 1.05) ^ 0.62)
-		up = math.max(0, up)
-		local hip = -25 + 50 * step(q, 0, 1) + 21 * up
-		local knee = -4 - 58 * up
-		return hip, knee, -hip - knee - 34 * up
-	end
-	local function back(u)
-		-- бег спиной вперёд: нога уходит назад по воздуху, встаёт на носок и проходит под телом
-		if u < 0.52 then
-			local q = u / 0.52
-			local hip = -27 + 57 * q
-			local knee = -13 - 15 * sin(q * math.pi)
-			return hip, knee, -hip * 0.75 - knee - 10 * (1 - q)
-		end
-		local q = (u - 0.52) / 0.48
-		local s = q * q * (3 - 2 * q)
-		local up = sin(q * math.pi)
-		return 30 - 57 * s + 10 * up, -13 - 66 * up, 12 * up - 6
-	end
-	AV.on(game:GetService("RunService").Stepped, function(time)
-		puppet.time = time
-		if not st or pose.k < 0.01 then
-			return
-		end
-		local c, hum = charOf()
-		if not c or c ~= st.c then
-			return
-		end
-		puppet.bind(c, hum)
-		local k, f, v = pose.k, pose.f, MoonMod.v
-		if v.Steps == 3 then
-			-- ноги игры не трогаем, только плечи и голова
-			puppet.add("w", 0, -0.14 * pose.turn * k, -0.08 * pose.lean * k)
-			puppet.add("n", 0, 0.45 * pose.turn * k, -0.1 * pose.lean * k)
-			return
-		end
-		local P = {}
-		local kind = v.Steps == 2 and back or glide
-		local calm = v.Steps == 2 and 1 or 0
-		for i, s in ipairs({"l", "r"}) do
-			local u = (f + (i - 1) * 0.5) % 1
-			local hip, knee, foot = kind(u)
-			local out = i == 1 and -1 or 1
-			-- ноги чуть расставлены, на наклоне внешняя нога уходит шире
-			P["h" .. s] = A(rad(hip), 0, rad(out * 2.5) + 0.1 * pose.lean)
-			P["k" .. s] = A(rad(knee), 0, 0)
-			P["a" .. s] = A(rad(foot), 0, -rad(out * 2.5))
-			-- руки: против ног, мягко, локти согнуты
-			local w = sin((u + 0.25) * TAU)
-			P["s" .. s] = A(rad((calm == 1 and 30 or 17) * w + 6), 0, rad(out * (5 + 5 * pose.tap)) + math.max(0, out * pose.lean) * out * 0.17)
-			P["e" .. s] = A(rad((calm == 1 and 62 or 34) + 9 * w), 0, 0)
-		end
-		-- таз и плечи крутятся навстречу друг другу, голова оглядывается туда, куда едешь
-		local twist = sin(f * TAU) * (calm == 1 and 0.11 or 0.07)
-		P.root = CF(0, -(calm == 1 and 0.1 or 0.07) + 0.035 * cos(f * 2 * TAU), 0) * A(0, twist, 0.03 * sin(f * TAU))
-		P.w = A(-rad(calm == 1 and 7 or 2.5), -2 * twist - 0.14 * pose.turn, -0.1 * pose.lean)
-		P.n = A(rad(calm == 1 and 5 or 1), twist + 0.62 * pose.turn, -0.12 * pose.lean)
-		puppet.pose(P, k)
-	end)
-	MoonMod = Module({
-		name = "Moonwalk",
-		cat = "Fun",
-		group = "turn",
-		settings = {
-			{type = "list", name = "Style", options = {"Smooth", "Jerky", "Side Slide", "To Camera"}, default = 1},
-			-- как идут ноги: скользят по полу, шагают назад или остаются от игры
-			{type = "list", name = "Steps", options = {"Glide", "Back Step", "Game Run"}, default = 1},
-			{type = "slider", name = "Weave", min = 0, max = 2.5, step = 0.1, default = 1.2}, -- на сколько шагов тело уходит вправо-влево
-			{type = "slider", name = "Sway", min = 0, max = 60, step = 1, default = 26}, -- на сколько градусов поворачивается
-			{type = "slider", name = "Sway Speed", min = 0.3, max = 3, step = 0.1, default = 1},
-			{type = "slider", name = "Taps Per Second", min = 0.8, max = 6, step = 0.1, default = 2}, -- Jerky: как часто жмёшь A и D
-			{type = "slider", name = "Lean", min = 0, max = 2, step = 0.1, default = 1},
-			{type = "toggle", name = "Spins", default = false}, -- время от времени быстрый оборот вокруг себя
-			{type = "toggle", name = "Others See It", default = false}, -- разворачивает персонажа по-настоящему. Выключено: видишь только ты
-			{type = "toggle", name = "Catalog Dance", default = false}, -- вместо этого берёт эмоцию Moonwalk из каталога: её видят все
-		},
-		onToggle = function(on)
-			if not on then
-				-- не обрываем: тело само плавно разворачивается обратно
-				if st and not AV.gone then
-					st.out = true
-				else
-					loop.off()
-					free()
-				end
-				return
-			end
-			if MoonMod.v["Catalog Dance"] and AV.playEmote then
-				for _, m in ipairs(AV.modules) do
-					if m.name == "Emote Run" and not m.enabled then
-						setEnabled(m, true)
-					end
-				end
-				AV.playEmote("Moonwalk")
-			end
-			if st then
-				st.out = nil
-				return
-			end
-			loop.on(function(dt)
-				local c, hum, root = charOf()
-				if not hum then
-					return
-				end
-				local v = MoonMod.v
-				if not st or st.c ~= c or not st.j.Parent then
-					local gone_ = st and st.out
-					free()
-					local j = J.of(c)
-					if not j or gone_ then
-						if gone_ then
-							loop.off()
-						end
-						return
-					end
-					AV.moon = true
-					-- плавный бег мог сдвинуть этот сустав: берём его родное место
-					local real = AV.baseC0[j] or J.read(j)
-					home[j], AV.baseC0[j] = real, real
-					local look = root.CFrame.LookVector
-					local now = math.atan2(-look.X, -look.Z)
-					st = {c = c, hum = hum, j = j, vis = now, vv = 0, head = now, way = now, wv = 0, go = 0, t = 0, ph = 0, x = 0, xv = 0, off = 0, ov = 0, ax = 0, wait = 0, sign = 1, gap = 0.5, room = 1, probe = 0, turn = 0, spd = 0, next = rnd(4, 7), whirl = 1}
-				end
-				dt = clamp(dt, 1e-3, 0.05)
-				local s = st
-				s.t += dt
-				local vel = root.AssemblyLinearVelocity
-				local speed = V3(vel.X, 0, vel.Z).Magnitude
-				s.spd += (speed - s.spd) * ease(dt, 8)
-				local md = hum.MoveDirection
-				local moving = md.Magnitude > 0.05 and speed > 1.5
-				local bad = hum.Sit or hum.PlatformStand or root.Anchored or hum.Health <= 0 or AV.emoting
-				local ground = hum.FloorMaterial ~= S.Air
-				local want = moving and not bad and not s.out and 1 or 0
-				s.go += (want - s.go) * ease(dt, want == 1 and 5 or 7)
-				if moving then
-					s.head = math.atan2(-md.X, -md.Z)
-				end
-				local look = root.CFrame.LookVector
-				local now = math.atan2(-look.X, -look.Z)
-				-- куда смотрит спина
-				local aim = s.head + (v.Style == 3 and math.pi / 2 or math.pi)
-				if v.Style == 4 then
-					local cam = workspace.CurrentCamera
-					local d = cam and cam.CFrame.Position - root.Position or V3(0, 0, -1)
-					aim = math.atan2(-d.X, -d.Z)
-				end
-				if s.out or bad then
-					aim = now
-				end
-				s.vis, s.vv = spring(s.vis, s.vv, s.vis + wrap(aim - s.vis), 8.5, 1, dt)
-				-- направление пути тоже плавное: развернулся на бегу - тело обходит дугой, а не перескакивает
-				s.way, s.wv = spring(s.way, s.wv, s.way + wrap(s.head - s.way), 8, 1, dt)
-				-- ПУТЬ ВБОК
-				local W, S_ = v.Weave * s.room, rad(v.Sway)
-				local x, off, ax
-				if v.Style == 2 then
-					-- нажал A или D: тело быстро бросает на другую сторону, дальше оно мягко уезжает туда же до следующего нажатия
-					s.wait -= dt
-					if s.wait <= 0 then
-						s.gap = 1 / v["Taps Per Second"] * rnd(0.82, 1.22)
-						s.wait, s.sign = s.gap, -s.sign
-						pose.tap = 1
-					end
-					local late = 1 - s.wait / s.gap
-					local before = s.xv
-					s.x, s.xv = spring(s.x, s.xv, s.sign * W * (0.5 + 0.35 * late), 7.5, 1, dt)
-					s.off, s.ov = spring(s.off, s.ov, -s.sign * S_ * (0.8 + 0.45 * late), 17, 0.82, dt)
-					x, off, ax = s.x, s.off, (s.xv - before) / dt
-				else
-					-- змейка: сдвиг - синус, поворот идёт по касательной к пути, наклон - в центр поворота
-					local om = TAU / 2.7 * v["Sway Speed"]
-					s.ph += dt * om * (1 + 0.1 * math.noise(s.t * 0.3, 7))
-					x, off, ax = W * sin(s.ph), -S_ * cos(s.ph), -W * om * om * sin(s.ph)
-					s.x, s.off = x, off
-				end
-				pose.tap *= math.exp(-dt * 7)
-				s.ax += (ax - s.ax) * ease(dt, v.Style == 2 and 9 or 20)
-				-- у стены вбок не уводим
-				local d = V3(-sin(s.way), 0, -cos(s.way))
-				local right = V3(-d.Z, 0, d.X)
-				s.probe -= dt
-				if s.probe <= 0 then
-					s.probe = 0.1
-					feel.FilterDescendantsInstances = {c}
-					local reach = v.Weave + 1.6
-					local near_ = reach
-					for _, w in ipairs({right, -right}) do
-						local hit = workspace:Raycast(root.Position, w * reach, feel)
-						if hit then
-							near_ = math.min(near_, (hit.Position - root.Position).Magnitude)
-						end
-					end
-					s.free = clamp((near_ - 1.6) / math.max(0.1, v.Weave), 0, 1)
-				end
-				s.room += ((s.free or 1) - s.room) * ease(dt, 6)
-				-- оборот вокруг себя
-				s.whirl = math.min(1, s.whirl + dt / 0.8)
-				if v.Spins and moving and ground and not s.out then
-					s.next -= dt
-					if s.next <= 0 then
-						s.next, s.whirl = rnd(4.5, 8), 0
-					end
-				end
-				local go = s.go
-				-- место тела в мире: сдвиг вбок, наклон от пола, поворот
-				local tilt = clamp(s.ax * 0.021, -0.24, 0.24) * v.Lean * go
-				local tip = clamp(s.spd * 0.0024, 0, 0.07) * v.Lean * go * (v.Style == 3 and 0 or 1)
-				local low = CF(0, -2.8, 0)
-				local at = root.Position + right * (x * go)
-				local yaw = s.vis + off * go * (v.Style == 4 and 0.5 or 1) + TAU * step(s.whirl, 0, 1)
-				local body = CF(at) * low * CFrame.fromAxisAngle(d, tilt) * CFrame.fromAxisAngle(right, tip) * low:Inverse() * A(0, yaw, 0)
-				if s.out and math.abs(wrap(now - s.vis)) < 0.03 and go < 0.03 then
-					loop.off()
-					free()
-					return
-				end
-				J.write(s.j, root.CFrame:Inverse() * body * home[s.j])
-				-- чтобы видели и другие: мягкий поворот силами самой игры, без телепортов
-				if v["Others See It"] and not s.out and not bad then
-					if not s.align then
-						s.at = new("Attachment", {Name = "AreVisualsMoon"}, root)
-						s.align = new("AlignOrientation", {Name = "AreVisualsMoon", Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = s.at, MaxTorque = 1e6, Responsiveness = 60, RigidityEnabled = false}, root)
-					end
-					hum.AutoRotate = false
-					s.align.CFrame = A(0, s.vis + off * go, 0)
-				elseif s.align then
-					s.align:Destroy()
-					s.at:Destroy()
-					s.align = nil
-					hum.AutoRotate = true
-				end
-				AV.sliding = moving and ground
-				-- ноги и руки
-				pose.k += ((moving and ground and not s.out and not bad and 1 or 0) - pose.k) * ease(dt, 9)
-				pose.f = (pose.f + dt * clamp(s.spd / 16, 0.55, 1.6) * (v.Steps == 2 and 1.75 or 1.15)) % 1
-				pose.turn += (clamp(off / math.max(0.2, S_), -1.2, 1.2) * -go - pose.turn) * ease(dt, 7)
-				pose.lean += (clamp(s.ax * 0.12, -1, 1) * go - pose.lean) * ease(dt, 10)
-			end, true)
-		end,
-	})
-end
-
 -- SCREEN: SMOOTH PICTURE. Картинка как в дорогой игре: камера с мягкой инерцией, чуть живая, на резком повороте лёгкое размытие,
 -- дальний план мягкий, свет немного светится. Каждая часть настраивается отдельно
 do
@@ -50524,7 +50847,7 @@ do
 		local WheelMod
 		local ring
 		local set = {}
-		local NAMES = {"Griddy", "Take The L", "Floss", "Orange Justice", "Dab", "Rampage", "Moonwalk", "Wave"}
+		local NAMES = {"Griddy", "L Dance", "Floss", "Pony Ride", "Dab", "Shuffle", "Victory", "Big Wave"}
 		for i, n in ipairs(NAMES) do
 			set[i] = {type = "input", name = "Slot " .. i, placeholder = "Emote name", default = n}
 		end
@@ -50537,9 +50860,9 @@ do
 			end
 			ring = nil
 			q.c:Disconnect()
-			tw(q.size, 0.16, {Scale = 0.82}, Enum.EasingStyle.Quad)
-			tw(q.all, 0.16, {GroupTransparency = 1})
-			task.delay(0.2, function()
+			tw(q.size, 0.12, {Scale = 0.6}, Enum.EasingStyle.Quad)
+			tw(q.dim, 0.12, {BackgroundTransparency = 1})
+			task.delay(0.12, function()
 				q.g:Destroy()
 			end)
 			if run and not q.pick and q.far then
@@ -50573,59 +50896,82 @@ do
 			local g = AV.topScreen("AreVisualsWheel", 30)
 			g.IgnoreGuiInset = true
 			local W, H = g.AbsoluteSize.X, g.AbsoluteSize.Y
-			local z = math.min(W, H) * 0.82
-			local all = new("CanvasGroup", {AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(z, z), BackgroundTransparency = 1, GroupTransparency = 1}, g)
-			local size = new("UIScale", {Scale = 0.8}, all)
-			tw(all, 0.18, {GroupTransparency = 0})
-			tw(size, 0.28, {Scale = 1}, Enum.EasingStyle.Back)
-			-- мягкая тёмная подложка кольцом
-			local base = new("Frame", {BackgroundColor3 = RGB(10, 12, 20), BackgroundTransparency = 0.3, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.98, 0.98)}, all)
-			AV.corner(base, 2000)
-			new("UIStroke", {Color = WHITE, Transparency = 0.86, Thickness = 1}, base)
-			local mid = new("Frame", {BackgroundColor3 = RGB(18, 21, 34), BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.32, 0.32), ZIndex = 3}, all)
+			local z = math.min(W, H) * 0.86
+			local dim = new("Frame", {BackgroundColor3 = BLACK, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1)}, g)
+			tw(dim, 0.2, {BackgroundTransparency = 0.52})
+			local all = new("Frame", {AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(z, z), BackgroundTransparency = 1}, g)
+			local size = new("UIScale", {Scale = 0.86}, all)
+			tw(size, 0.24, {Scale = 1}, Enum.EasingStyle.Back)
+			local base = photo(all, "x_wheel", {ImageTransparency = 1})
+			tw(base, 0.16, {ImageTransparency = 0})
+			local lit = photo(all, "x_wseg", {ImageColor3 = AV.ACCENT, ImageTransparency = 1, ZIndex = 2})
+			-- середина: большой человечек танцует то, на что ты навёл
+			local mid = new("Frame", {BackgroundColor3 = RGB(13, 15, 25), BackgroundTransparency = 0.12, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.3, 0.3), ZIndex = 3}, all)
 			AV.corner(mid, 2000)
-			local ink = AV.text(mid, T("Выбери", "Choose"), math.floor(z * 0.044), {Size = UDim2.fromScale(0.88, 0.6), AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, FontFace = FONT_BOLD, ZIndex = 4})
-			local hand = new("Frame", {BackgroundColor3 = AV.ACCENT, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Size = UDim2.fromScale(0.03, 0.03), Visible = false, ZIndex = 4}, all)
-			AV.corner(hand, 100)
+			local rim = new("UIStroke", {Color = WHITE, Transparency = 0.78, Thickness = 1.5}, mid)
+			local big = AV.emoteFigure(mid, z * 0.2, {Position = UDim2.fromScale(0.5, 0.43), ZIndex = 5})
+			local ink = AV.text(mid, "", math.floor(z * 0.026), {Size = UDim2.fromScale(0.9, 0.16), AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.82), TextXAlignment = Enum.TextXAlignment.Center, FontFace = FONT_BOLD, ZIndex = 6, TextTruncate = Enum.TextTruncate.AtEnd})
+			local stop_ = new("Frame", {BackgroundColor3 = RGB(255, 92, 92), BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.42), Size = UDim2.fromScale(0.2, 0.2), ZIndex = 5}, mid)
+			AV.corner(stop_, math.floor(z * 0.01))
 			local cells = {}
 			for i = 1, 8 do
 				local a = (i - 1) / 8 * TAU - math.pi / 2
-				local b = new("Frame", {BackgroundColor3 = RGB(34, 39, 60), BackgroundTransparency = 0.1, BorderSizePixel = 0, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5 + math.cos(a) * 0.345, 0.5 + math.sin(a) * 0.345), Size = UDim2.fromScale(0.21, 0.21), ZIndex = 2}, all)
-				AV.corner(b, 2000)
+				local x, y = math.cos(a) * 0.318, math.sin(a) * 0.318
 				local word = WheelMod.v["Slot " .. i]
-				local l = AV.text(b, word ~= "" and word or "–", math.floor(z * 0.033), {Size = UDim2.fromScale(0.86, 0.8), AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, FontFace = FONT_BOLD, ZIndex = 3})
-				cells[i] = {b = b, l = l, k = 0, a = a}
+				word = type(word) == "string" and word or ""
+				local own_ = AV.emoteFigure(all, z * 0.17, {Position = UDim2.fromScale(0.5 + x, 0.5 + y - 0.022), ZIndex = 4})
+				local has = own_(word, 0, WHITE, 1)
+				local l = AV.text(all, word ~= "" and word or "+", math.floor(z * 0.0215), {Size = UDim2.fromScale(0.2, 0.05), AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5 + x, 0.5 + y + (has and 0.078 or 0)), TextXAlignment = Enum.TextXAlignment.Center, FontFace = FONT_BOLD, ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd})
+				cells[i] = {fig = own_, l = l, k = 0, word = word, t = i * 0.7}
 			end
-			local q = {g = g, far = true, all = all, size = size, cells = cells, from = UIS:GetMouseLocation(), touch = nil}
+			local q = {g = g, far = true, all = all, dim = dim, size = size, cells = cells, touch = nil, born = os.clock(), t = 0}
 			ring = q
 			q.c = AV.on(RS_.RenderStepped, function(dt)
 				if not WheelMod.live or AV.gone then
 					return hide(false)
 				end
+				q.t += dt
 				local home = V2(W / 2, H / 2)
 				local at = q.touch or UIS:GetMouseLocation()
 				local way = at - home
-				-- мышь спрятана в середине экрана (вид от первого лица): считаем её движение
+				-- мышь спрятана в середине экрана (вид от первого лица или захват камеры): считаем её движение
 				if not q.touch and UIS.MouseBehavior == Enum.MouseBehavior.LockCenter then
 					q.sum = (q.sum or Vector2.zero) + UIS:GetMouseDelta()
-					way = q.sum * 1.6
+					if q.sum.Magnitude > z * 0.2 then
+						q.sum = q.sum.Unit * z * 0.2
+					end
+					way = q.sum * 2
 				end
 				local far = way.Magnitude
-				local pick = far > z * 0.12 and (math.floor((math.atan2(way.Y, way.X) + math.pi / 2) / TAU * 8 + 0.5) % 8 + 1) or nil
+				local pick = far > z * 0.15 and (math.floor((math.atan2(way.Y, way.X) + math.pi / 2) / TAU * 8 + 0.5) % 8 + 1) or nil
 				if pick ~= q.pick then
-					q.pick = pick
-					ink.Text = pick and WheelMod.v["Slot " .. pick] or T("Стоп", "Stop")
+					q.pick, q.t = pick, 0
 				end
-				hand.Visible = far > z * 0.03
-				if far > 1 then
-					local r = math.min(far / z, 0.19)
-					hand.Position = UDim2.fromScale(0.5 + way.X / far * r, 0.5 + way.Y / far * r)
+				local c = pick and cells[pick]
+				ink.Text = c and (c.word ~= "" and c.word or T("Пусто", "Empty")) or T("Стоп", "Stop")
+				local drawn = big(c and c.word, q.t + 0.3, WHITE, 1)
+				stop_.Visible = c == nil
+				if c and not drawn then
+					ink.Text = c.word
 				end
+				rim.Color = c and AV.ACCENT or RGB(255, 120, 120)
+				-- подсветка плавно переезжает на выбранную долю
+				if c then
+					local goal = (pick - 1) * 45
+					q.rot = q.rot and q.rot + ((goal - q.rot + 180) % 360 - 180) * ease(dt, 26) or goal
+					lit.Rotation = q.rot
+				end
+				q.glow = (q.glow or 0) + ((c and 1 or 0) - (q.glow or 0)) * ease(dt, 18)
+				lit.ImageTransparency = 1 - 0.92 * q.glow
+				q.beat = (q.beat or 0) + dt
 				for i, s in ipairs(cells) do
-					s.k += ((i == pick and 1 or 0) - s.k) * ease(dt, 20)
-					s.b.Size = UDim2.fromScale(0.21 + 0.035 * s.k, 0.21 + 0.035 * s.k)
-					s.b.BackgroundColor3 = RGB(34, 39, 60):Lerp(AV.ACCENT, s.k)
-					s.l.TextColor3 = WHITE:Lerp(RGB(12, 16, 24), s.k)
+					s.k += ((i == pick and 1 or 0) - s.k) * ease(dt, 18)
+					-- человечки танцуют: выбранный в полную силу, остальные тише
+					s.t += dt * (0.55 + 0.45 * s.k)
+					if i == pick or (math.floor(q.beat * 30) + i) % 2 == 0 then
+						s.fig(s.word, s.t, WHITE:Lerp(RGB(12, 15, 24), s.k), 0.72 + 0.28 * s.k)
+					end
+					s.l.TextColor3 = RGB(206, 212, 226):Lerp(RGB(12, 15, 24), s.k)
 				end
 			end)
 		end
@@ -50663,7 +51009,11 @@ do
 		end)
 		AV.on(UIS.InputBegan, function(i, typing)
 			if hears(WheelMod, i, typing) then
-				show()
+				if ring then
+					hide(false)
+				else
+					show()
+				end
 			elseif ring and ring.tap and AV.isPress(i) then
 				local inset = game:GetService("GuiService"):GetGuiInset()
 				ring.touch = V2(i.Position.X + inset.X, i.Position.Y + inset.Y)
@@ -50677,7 +51027,11 @@ do
 		end)
 		AV.on(UIS.InputEnded, function(i)
 			if ring and not ring.tap and i.KeyCode.Name == WheelMod.v.Key then
-				hide(true)
+				if not ring.pick and os.clock() - ring.born < 0.28 then
+					ring.tap = true -- коротко нажал: колесо остаётся открытым, выбираешь щелчком
+				else
+					hide(true)
+				end
 			elseif ring and ring.touch and AV.isPress(i) then
 				-- отпустил палец на эмоции: включаем. Коснулся мимо: закрываем
 				task.delay(0.05, hide, true)
@@ -50951,7 +51305,7 @@ do
 	end
 	local Vol = {}
 	AV.vol = Vol
-	local GRID = {x_boom = {8, 8}, x_ring = {4, 4}, x_edge = {4, 4}, x_edgeb = {4, 4}, x_rock1 = {8, 8}, x_rock2 = {8, 8}, x_orb = {4, 4}, x_torn = {4, 2}, x_cloud = {4, 2}, x_qso = {4, 4}, x_qjet = {8, 1}, x_arc = {4, 4}, x_splash = {4, 4}}
+	local GRID = {x_boom = {8, 8}, x_ring = {4, 4}, x_edge = {4, 4}, x_edgeb = {4, 4}, x_rock1 = {8, 8}, x_rock2 = {8, 8}, x_orb = {4, 4}, x_torn = {4, 2}, x_cloud = {4, 2}, x_deer = {4, 4}, x_sled = {2, 2}, x_tree = {4, 2}, x_treel = {4, 2}, x_qso = {4, 4}, x_qjet = {8, 1}, x_arc = {4, 4}, x_splash = {4, 4}}
 	-- лист кадров как картинка: set(номер)
 	function Vol.sheet(parent, name, props)
 		local g, q = GRID[name], AV.pack and AV.pack[name]
@@ -51178,129 +51532,6 @@ do
 		Vol.gui = AV.topScreen("AreVisualsWarm", 0)
 	end)
 
-	-- MOVEMENT: WATER WALK. Под ногами гладь воды: от каждого шага круги и брызги, на ходу поднимается волна
-	do
-		local WaterMod
-		local loop, folder, q = Loop(), nil, nil
-		local function build()
-			if folder then
-				folder:Destroy()
-			end
-			folder = fxFolder("WaterWalk")
-			local v = WaterMod.v
-			q = {rings = {}, n = 0, foot = {{}, {}}}
-			local p, f, sg = plate(folder, v.Size, v.Size, 384, 384, true)
-			sg.LightInfluence, sg.Brightness = 0.35, 1.3
-			local g = new("CanvasGroup", {BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1)}, f)
-			AV.corner(g, 400)
-			q.pool, q.group = p, g
-			q.deep = skin(photo(g, nil, {ImageColor3 = v.Color:Lerp(RGB(8, 40, 74), 0.45), ImageTransparency = 0.25, Size = UDim2.fromScale(1.15, 1.15)}), "glow")
-			q.waves = {}
-			for i = 1, 2 do
-				q.waves[i] = photo(g, "fl_caust", {ImageColor3 = v.Color:Lerp(WHITE, 0.45), ImageTransparency = 0.45, Size = UDim2.fromScale(1.6, 1.6), ScaleType = Enum.ScaleType.Tile, TileSize = UDim2.fromScale(0.42 + 0.13 * i, 0.42 + 0.13 * i)})
-			end
-			for i = 1, IS_PHONE and 8 or 14 do
-				local r, rf, rs_ = plate(folder, 1, 1, 192, 192, true)
-				rs_.LightInfluence, rs_.Brightness = 0.2, 1.7
-				q.rings[i] = {p = r, t = 9, l = skin(photo(rf, nil, {ImageColor3 = v.Color:Lerp(WHITE, 0.62), ImageTransparency = 1}), "ripple")}
-			end
-			q.hub = fxPart(folder, {Transparency = 1, Size = V3(0.3, 0.1, 0.3)})
-			q.jet = Vol.puff(q.hub, "x_splash", nil, {Lifetime = NR(0.5, 0.75), Speed = NR(0.4, 1.4), EmissionDirection = Enum.NormalId.Top, SpreadAngle = V2(14, 14), Rotation = NR(-8, 8), Size = ns(0, 1.7 * v.Splash, 1, 2.3 * v.Splash), Color = cs(v.Color:Lerp(WHITE, 0.7)), LightInfluence = 0.3, LightEmission = 0.25, Brightness = 1.6})
-			q.mist = skin(new("ParticleEmitter", {Rate = 0, Lifetime = NR(0.4, 0.9), Speed = NR(1, 4), EmissionDirection = Enum.NormalId.Top, SpreadAngle = V2(60, 60), Acceleration = V3(0, -9, 0), Rotation = NR(0, 360), Size = ns(0, 0.12, 0.4, 0.3, 1, 0.05), Transparency = ns(0, 0.2, 1, 1), Color = cs(v.Color:Lerp(WHITE, 0.75)), LightInfluence = 0.4}, q.hub), "drop")
-		end
-		WaterMod = Module({
-			name = "Water Walk",
-			cat = "Movement",
-			settings = {
-				{type = "slider", name = "Size", min = 5, max = 20, step = 0.5, default = 11},
-				{type = "slider", name = "Splash", min = 0, max = 2, step = 0.1, default = 1},
-				{type = "slider", name = "Sound", min = 0, max = 1, step = 0.05, default = 0.35},
-				{type = "color", name = "Color", default = RGB(92, 190, 240)},
-			},
-			onToggle = function(on)
-				loop.off()
-				if folder then
-					folder:Destroy()
-					folder, q = nil, nil
-				end
-				if not on then
-					return
-				end
-				build()
-				local t, a = 0, 0
-				loop.on(function(dt)
-					local root = rootOf()
-					if not root then
-						return
-					end
-					if WaterMod.stale then
-						WaterMod.stale = false
-						build()
-					end
-					dt = math.min(dt, 0.05)
-					t += dt
-					local v, char = WaterMod.v, root.Parent
-					local hit = AV.floorAt(root.Position, 6, folder)
-					local vel = flat(root.AssemblyLinearVelocity)
-					a += ((hit and 1 or 0) - a) * ease(dt, 6)
-					local list, cfs = {}, {}
-					if hit then
-						q.y = hit.Position.Y
-						list[1], cfs[1] = q.pool, CF(root.Position.X, q.y + 0.05, root.Position.Z)
-					end
-					q.group.GroupTransparency = 1 - a * 0.92
-					-- рисунок волн стоит на месте в мире, а не едет вместе с тобой
-					for i, w in ipairs(q.waves) do
-						local k = 384 / v.Size
-						local tile = 384 * (0.42 + 0.13 * i)
-						local x, z = -root.Position.X * k + t * (9 + 5 * i), -root.Position.Z * k + t * (i == 1 and 7 or -11)
-						w.Position = UDim2.new(0.5, x % tile - tile / 2, 0.5, z % tile - tile / 2)
-					end
-					for i, side in ipairs({"Left", "Right"}) do
-						local foot = char:FindFirstChild(side .. "Foot") or char:FindFirstChild(side .. " Leg")
-						if foot and hit then
-							local sole = foot.CFrame * V3(0, -foot.Size.Y / 2, 0)
-							local low = sole.Y - hit.Position.Y < 0.5
-							local s = q.foot[i]
-							s.wait = (s.wait or 0) - dt
-							if low and not s.low and s.wait <= 0 and vel.Magnitude > 2 or low and vel.Magnitude < 1 and s.wait < -2.4 then
-								s.wait = 0.16
-								q.n = q.n % #q.rings + 1
-								local r = q.rings[q.n]
-								r.t, r.at, r.z = 0, V3(sole.X, hit.Position.Y + 0.07 + q.n * 0.002, sole.Z), rnd(0.85, 1.2) * (vel.Magnitude > 2 and 1 or 0.6)
-								if vel.Magnitude > 2 and v.Splash > 0 then
-									q.hub.CFrame = CF(sole.X, hit.Position.Y + 0.55 * v.Splash, sole.Z)
-									q.jet:Emit(1)
-									q.mist:Emit(math.floor(6 * v.Splash * perf.lite(0.5)))
-									if v.Sound > 0 then
-										local snd = Vol.sound("x_sstep", q.hub, v.Sound, {PlaybackSpeed = rnd(0.85, 1.25)})
-										game:GetService("Debris"):AddItem(snd, 1.2)
-									end
-								end
-							end
-							s.low = low
-						end
-					end
-					for _, r in ipairs(q.rings) do
-						if r.t < 1.7 then
-							r.t += dt
-							local f = r.t / 1.6
-							local z = (0.6 + 6.2 * (1 - (1 - math.min(1, f)) ^ 2)) * r.z
-							r.p.Size = V3(z, 0.05, z)
-							list[#list + 1], cfs[#cfs + 1] = r.p, CF(r.at)
-							r.l.ImageTransparency = 0.2 + 0.8 * math.min(1, f)
-						end
-					end
-					workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
-				end, "body")
-			end,
-			onChange = function(name)
-				if name ~= "Sound" then
-					WaterMod.stale = true
-				end
-			end,
-		})
-	end
 
 	-- SCREEN: SCREEN FRAME. Края экрана живые: горят, покрываются инеем, бьются молниями или дымят
 	do
@@ -51548,132 +51779,6 @@ do
 		})
 	end
 
-	-- WORLD: TORNADO. Огромный смерч бродит вдалеке: крутится воронка, внизу пыль и обломки, внутри сверкает
-	do
-		local TornMod
-		local loop, folder, q = Loop(), nil, nil
-		local function build()
-			if folder then
-				folder:Destroy()
-			end
-			folder = fxFolder("Tornado")
-			local v = TornMod.v
-			local H = v.Height
-			q = {H = H, junk = {}, a = rnd(0, TAU)}
-			q.hub = fxPart(folder, {Transparency = 1, Size = V3(1, 1, 1)})
-			q.g = new("BillboardGui", {Size = UDim2.fromScale(H * 0.62, H), LightInfluence = 0, MaxDistance = 1e5, Brightness = 1}, q.hub)
-			-- две картинки сменяют друг друга плавно, поэтому воронка течёт, а не щёлкает
-			q.s = {Vol.sheet(q.g, "x_torn"), Vol.sheet(q.g, "x_torn")}
-			q.arc = Vol.sheet(q.g, "x_arc", {Size = UDim2.fromScale(0.4, 0.62), Position = UDim2.fromScale(0.5, 0.52), ImageTransparency = 1, ImageColor3 = RGB(214, 224, 255), ZIndex = 3})
-			q.sky = new("BillboardGui", {Size = UDim2.fromScale(H * 2.6, H * 0.62), StudsOffsetWorldSpace = V3(0, H * 0.56, 0), LightInfluence = 0, MaxDistance = 1e5}, q.hub)
-			q.cloud = {}
-			for i = 1, 6 do
-				q.cloud[i] = photo(q.sky, "t_smoke", {Size = UDim2.fromScale(0.46, 1.9), Position = UDim2.fromScale(0.14 + (i - 1) * 0.145, 0.5 + 0.08 * (i % 2)), ImageRectSize = V2(192, 192), ImageTransparency = 0.3, Rotation = i * 63})
-			end
-			q.foot = fxPart(folder, {Transparency = 1, Size = V3(H * 0.16, 1, H * 0.16)})
-			q.dust = skin(new("ParticleEmitter", {Rate = 26 * perf.lite(0.4), Lifetime = NR(2, 4), Speed = NR(H * 0.05, H * 0.12), EmissionDirection = Enum.NormalId.Top, SpreadAngle = V2(75, 75), Drag = 0.6, Rotation = NR(0, 360), RotSpeed = NR(-60, 60), Size = ns(0, H * 0.06, 1, H * 0.24), Transparency = ns(0, 1, 0.2, 0.5, 1, 1), LightInfluence = 0.8}, q.foot), "smoke")
-			for i = 1, perf.low and 6 or IS_PHONE and 10 or 22 do
-				local s = rnd(0.008, 0.024) * H
-				q.junk[i] = {p = solid(folder, i % 3 == 0 and "wedge" or "box", V3(s, s * rnd(0.15, 0.6), s * rnd(0.6, 1.6)), RGB(74, 64, 56):Lerp(BLACK, rnd(0, 0.5)), S.Wood), h = rnd(0, 1), a = rnd(0, TAU), w = rnd(1.6, 3), up = rnd(0.05, 0.14)}
-			end
-			if v.Sound > 0 then
-				Vol.sound("x_swind", q.hub, v.Sound, {RollOffMode = Enum.RollOffMode.Linear, RollOffMinDistance = H * 0.6, RollOffMaxDistance = v.Distance * 2.6 + H}, true)
-			end
-		end
-		TornMod = Module({
-			name = "Tornado",
-			cat = "World",
-			settings = {
-				{type = "slider", name = "Distance", min = 60, max = 900, step = 10, default = 320},
-				{type = "slider", name = "Height", min = 60, max = 600, step = 10, default = 260},
-				{type = "slider", name = "Speed", min = 0.2, max = 3, step = 0.1, default = 1},
-				{type = "toggle", name = "Lightning Inside", default = true},
-				{type = "slider", name = "Sound", min = 0, max = 1, step = 0.05, default = 0.35},
-			},
-			onToggle = function(on)
-				loop.off()
-				if folder then
-					folder:Destroy()
-					folder, q = nil, nil
-				end
-				if not on then
-					return
-				end
-				build()
-				local t, home, y, zap, flash = 0, nil, nil, 2, 0
-				loop.on(function(dt)
-					local root = rootOf()
-					if not root then
-						return
-					end
-					if TornMod.stale then
-						TornMod.stale = false
-						build()
-						y = nil
-					end
-					dt = math.min(dt, 0.05)
-					local v = TornMod.v
-					t += dt * v.Speed
-					home = home and home:Lerp(flat(root.Position), ease(dt, 0.25)) or flat(root.Position)
-					-- бродит по широкой дуге, то ближе, то дальше
-					local a = q.a + t * 0.02 + 0.5 * math.noise(t * 0.05, 3)
-					local at = home + V3(math.cos(a), 0, math.sin(a)) * v.Distance * (1 + 0.28 * math.noise(t * 0.06, 8))
-					if not y or t > (q.look or 0) then
-						q.look = t + 1.5
-						local hit = workspace:Raycast(at + V3(0, 260 + root.Position.Y, 0), V3(0, -900, 0))
-						q.ground = hit and hit.Position.Y or root.Position.Y - 3
-					end
-					y = y and y + (q.ground - y) * ease(dt, 1.5) or q.ground
-					local H = q.H
-					local low = V3(at.X, y, at.Z)
-					local list, cfs = {q.hub, q.foot}, {CF(low + V3(0, H * 0.49, 0)), CF(low + V3(0, 1, 0))}
-					-- цвет по небу: днём серый, ночью почти чёрный
-					local sun = clamp(math.sin((L.ClockTime - 6) / 12 * math.pi) * 1.6 + 0.25, 0.1, 1)
-					local tone = RGB(150, 146, 148):Lerp(L.OutdoorAmbient, 0.25)
-					tone = Color3.new(tone.R * sun, tone.G * sun, tone.B * sun)
-					flash = math.max(0, flash - dt * 4.5)
-					zap -= dt
-					if v["Lightning Inside"] and zap <= 0 then
-						zap, flash = rnd(1.2, 5), 1
-						q.arc.set(math.random(16))
-						q.arc.l.Position = UDim2.fromScale(0.5 + rnd(-0.08, 0.08), rnd(0.34, 0.56))
-					end
-					local lit = tone:Lerp(RGB(206, 214, 255), flash * 0.75)
-					local f = t * 8
-					local k = f % 1
-					q.s[1].set(f)
-					q.s[2].set(f + 1)
-					q.s[1].l.ImageTransparency, q.s[2].l.ImageTransparency = 0.04 + 0.55 * k, 0.6 - 0.55 * k
-					q.s[1].l.ImageColor3, q.s[2].l.ImageColor3 = lit, lit
-					q.arc.l.ImageTransparency = 1 - flash
-					local sway = 2.2 * math.sin(t * 0.5) + 1.4 * math.noise(t * 0.7, 2)
-					q.s[1].l.Rotation, q.s[2].l.Rotation = sway, sway
-					for i, c in ipairs(q.cloud) do
-						local n = math.floor(t * 6 + i * 5) % 16
-						c.ImageRectOffset = V2(n % 4 * 192, n // 4 * 192)
-						c.ImageColor3 = tone:Lerp(BLACK, 0.25):Lerp(RGB(206, 214, 255), flash * 0.6)
-						c.Rotation = i * 63 + t * 5 * (i % 2 == 0 and 1 or -1)
-					end
-					q.dust.Color = cs(tone:Lerp(RGB(140, 118, 92), 0.45))
-					for i, j in ipairs(q.junk) do
-						j.h += dt * j.up * v.Speed
-						if j.h > 1 then
-							j.h = 0
-						end
-						local r = H * (0.05 + 0.10 * j.h + 0.2 * j.h ^ 3)
-						local b = j.a + t * j.w * (1.6 - 0.7 * j.h)
-						list[#list + 1], cfs[#cfs + 1] = j.p, CF(low + V3(math.cos(b) * r, H * 0.72 * j.h, math.sin(b) * r)) * A(b * 2, b, i)
-					end
-					workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
-				end, 60)
-			end,
-			onChange = function(name)
-				if name == "Height" or name == "Sound" or name == "Distance" then
-					TornMod.stale = true
-				end
-			end,
-		})
-	end
 
 	-- SPACE: ASTEROID BELT. Через всё небо тянется пояс камней: каждый крутится сам, ближние больше и быстрее, иногда один проносится рядом
 	do
@@ -52264,7 +52369,7 @@ do
 	end)
 end
 -- Список картинок. Сами они лежат в pictures.lua и читаются, только если их ещё нет в папке
-AV.pack = {au_h0 = {"png", 256, 128}, au_h1 = {"png", 256, 128}, au_h2 = {"png", 256, 128}, au_h3 = {"png", 256, 128}, au_h4 = {"png", 256, 128}, au_h5 = {"png", 256, 128}, au_h6 = {"png", 256, 128}, au_h7 = {"png", 256, 128}, au_l0 = {"png", 640, 320}, au_l1 = {"png", 640, 320}, au_l2 = {"png", 640, 320}, au_l3 = {"png", 640, 320}, au_l4 = {"png", 640, 320}, au_l5 = {"png", 640, 320}, au_l6 = {"png", 640, 320}, au_l7 = {"png", 640, 320}, bank1 = {"png", 384, 150}, bank2 = {"png", 384, 150}, bhd_blue = {"png", 384, 384}, bhd_fire = {"png", 384, 384}, bhd_vio = {"png", 384, 384}, bhl_blue = {"png", 384, 384}, bhl_fire = {"png", 384, 384}, bhl_vio = {"png", 384, 384}, bl_head = {"png", 64, 128}, bl_run = {"png", 1024, 1024}, bl_splat1 = {"png", 768, 768}, bl_splat2 = {"png", 768, 768}, blob = {"png", 128, 128}, corona1 = {"png", 384, 384}, cs_arm = {"png", 640, 640}, cs_dust = {"png", 512, 512}, cs_eject = {"png", 1024, 1024}, cs_fall = {"png", 1024, 1024}, cs_gar = {"png", 1024, 512}, cs_halo = {"png", 640, 640}, cs_inner = {"png", 512, 512}, cs_lens = {"png", 640, 640}, cs_micro = {"png", 1024, 1024}, cs_orbit = {"png", 1024, 1024}, cs_outer = {"png", 640, 640}, cs_stars = {"png", 1024, 1024}, cur_edge = {"png", 512, 512}, cur_fill = {"png", 512, 512}, ev_ava = {"png", 256, 256}, ev_lid = {"png", 1024, 576}, ev_line = {"png", 768, 96}, ev_mark = {"png", 128, 128}, ev_ring = {"png", 640, 640}, fl_caust = {"png", 256, 256}, fl_wing_l = {"png", 192, 256}, fl_wing_r = {"png", 192, 256}, flame1 = {"png", 384, 384}, flow1 = {"png", 96, 384}, flow2 = {"png", 96, 384}, foot_bare = {"png", 128, 256}, foot_bareg = {"png", 128, 256}, foot_boot = {"png", 128, 256}, foot_bootg = {"png", 128, 256}, frost = {"png", 192, 192}, gull_l = {"png", 128, 192}, gull_r = {"png", 128, 192}, hd10_1 = {"jpg", 384, 384}, hd10_2 = {"jpg", 384, 384}, hd10_3 = {"jpg", 384, 384}, hd10_4 = {"jpg", 384, 384}, hd10_5 = {"jpg", 384, 384}, hd10_6 = {"jpg", 64, 64}, hd11_1 = {"jpg", 384, 384}, hd11_2 = {"jpg", 384, 384}, hd11_3 = {"jpg", 384, 384}, hd11_4 = {"jpg", 384, 384}, hd11_5 = {"jpg", 384, 384}, hd11_6 = {"jpg", 64, 64}, hd12_1 = {"jpg", 384, 384}, hd12_2 = {"jpg", 384, 384}, hd12_3 = {"jpg", 384, 384}, hd12_4 = {"jpg", 384, 384}, hd12_5 = {"jpg", 384, 384}, hd12_6 = {"jpg", 64, 64}, hd13_1 = {"jpg", 384, 384}, hd13_2 = {"jpg", 384, 384}, hd13_3 = {"jpg", 384, 384}, hd13_4 = {"jpg", 384, 384}, hd13_5 = {"jpg", 384, 384}, hd13_6 = {"jpg", 64, 64}, hd14_1 = {"jpg", 384, 384}, hd14_2 = {"jpg", 384, 384}, hd14_3 = {"jpg", 384, 384}, hd14_4 = {"jpg", 384, 384}, hd14_5 = {"jpg", 384, 384}, hd14_6 = {"jpg", 64, 64}, hd15_1 = {"jpg", 384, 384}, hd15_2 = {"jpg", 384, 384}, hd15_3 = {"jpg", 384, 384}, hd15_4 = {"jpg", 384, 384}, hd15_5 = {"jpg", 384, 384}, hd15_6 = {"jpg", 64, 64}, hd16_1 = {"jpg", 384, 384}, hd16_2 = {"jpg", 384, 384}, hd16_3 = {"jpg", 384, 384}, hd16_4 = {"jpg", 384, 384}, hd16_5 = {"jpg", 384, 384}, hd16_6 = {"jpg", 64, 64}, hd17_1 = {"jpg", 384, 384}, hd17_2 = {"jpg", 384, 384}, hd17_3 = {"jpg", 384, 384}, hd17_4 = {"jpg", 384, 384}, hd17_5 = {"jpg", 384, 384}, hd17_6 = {"jpg", 64, 64}, hd18_1 = {"jpg", 384, 384}, hd18_2 = {"jpg", 384, 384}, hd18_3 = {"jpg", 384, 384}, hd18_4 = {"jpg", 384, 384}, hd18_5 = {"jpg", 384, 384}, hd18_6 = {"jpg", 64, 64}, hd1_1 = {"jpg", 384, 384}, hd1_2 = {"jpg", 384, 384}, hd1_3 = {"jpg", 384, 384}, hd1_4 = {"jpg", 384, 384}, hd1_5 = {"jpg", 384, 384}, hd1_6 = {"jpg", 64, 64}, hd2_1 = {"jpg", 384, 384}, hd2_2 = {"jpg", 384, 384}, hd2_3 = {"jpg", 384, 384}, hd2_4 = {"jpg", 384, 384}, hd2_5 = {"jpg", 384, 384}, hd2_6 = {"jpg", 64, 64}, hd3_1 = {"jpg", 384, 384}, hd3_2 = {"jpg", 384, 384}, hd3_3 = {"jpg", 384, 384}, hd3_4 = {"jpg", 384, 384}, hd3_5 = {"jpg", 384, 384}, hd3_6 = {"jpg", 64, 64}, hd4_1 = {"jpg", 384, 384}, hd4_2 = {"jpg", 384, 384}, hd4_3 = {"jpg", 384, 384}, hd4_4 = {"jpg", 384, 384}, hd4_5 = {"jpg", 384, 384}, hd4_6 = {"jpg", 64, 64}, hd5_1 = {"jpg", 384, 384}, hd5_2 = {"jpg", 384, 384}, hd5_3 = {"jpg", 384, 384}, hd5_4 = {"jpg", 384, 384}, hd5_5 = {"jpg", 384, 384}, hd5_6 = {"jpg", 64, 64}, hd6_1 = {"jpg", 384, 384}, hd6_2 = {"jpg", 384, 384}, hd6_3 = {"jpg", 384, 384}, hd6_4 = {"jpg", 384, 384}, hd6_5 = {"jpg", 384, 384}, hd6_6 = {"jpg", 64, 64}, hd7_1 = {"jpg", 384, 384}, hd7_2 = {"jpg", 384, 384}, hd7_3 = {"jpg", 384, 384}, hd7_4 = {"jpg", 384, 384}, hd7_5 = {"jpg", 384, 384}, hd7_6 = {"jpg", 64, 64}, hd8_1 = {"jpg", 384, 384}, hd8_2 = {"jpg", 384, 384}, hd8_3 = {"jpg", 384, 384}, hd8_4 = {"jpg", 384, 384}, hd8_5 = {"jpg", 384, 384}, hd8_6 = {"jpg", 64, 64}, hd9_1 = {"jpg", 384, 384}, hd9_2 = {"jpg", 384, 384}, hd9_3 = {"jpg", 384, 384}, hd9_4 = {"jpg", 384, 384}, hd9_5 = {"jpg", 384, 384}, hd9_6 = {"jpg", 64, 64}, hit_crack = {"png", 512, 512}, hit_hot = {"png", 512, 512}, hit_lines = {"png", 256, 256}, hit_pow = {"png", 320, 320}, hit_slash = {"png", 256, 256}, hit_spike = {"png", 256, 256}, hit_star = {"png", 128, 128}, i22_code = {"ogg", 1, 1}, i22_cut = {"ogg", 1, 1}, i22_drone = {"ogg", 1, 1}, i22_glitch = {"ogg", 1, 1}, i22_jaw = {"ogg", 1, 1}, i22_lunge = {"ogg", 1, 1}, i22_rise = {"ogg", 1, 1}, i22_scream = {"ogg", 1, 1}, i22_stab = {"ogg", 1, 1}, icons = {"png", 512, 512}, k_flake = {"png", 256, 256}, k_hole_blue = {"png", 1024, 1024}, k_hole_fire = {"png", 1024, 1024}, k_hole_vio = {"png", 1024, 1024}, lamp11 = {"png", 448, 196}, lamp2 = {"png", 512, 224}, lamp6 = {"png", 448, 196}, lens1 = {"png", 352, 352}, m3_01 = {"jpg", 1024, 1024}, m3_02 = {"jpg", 1024, 1024}, m3_03 = {"jpg", 1024, 1024}, m3_04 = {"jpg", 1024, 1024}, m3_05 = {"jpg", 1024, 1024}, m3_06 = {"jpg", 1024, 1024}, m3_07 = {"jpg", 1024, 1024}, m3_08 = {"jpg", 1024, 1024}, m3_09 = {"jpg", 1024, 1024}, m3_10 = {"jpg", 1024, 1024}, m3_11 = {"jpg", 1024, 1024}, m3_12 = {"jpg", 1024, 1024}, m3_13 = {"jpg", 1024, 1024}, m3_14 = {"jpg", 1024, 1024}, m3_15 = {"jpg", 1024, 1024}, m3_16 = {"jpg", 1024, 1024}, m3_17 = {"jpg", 1024, 1024}, m3_18 = {"jpg", 1024, 1024}, m3_19 = {"jpg", 1024, 1024}, m3_20 = {"jpg", 1024, 1024}, m3_21 = {"jpg", 1024, 1024}, m3_22 = {"jpg", 1024, 1024}, m3_23 = {"jpg", 1024, 1024}, m3_24 = {"jpg", 1024, 1024}, m3_25 = {"jpg", 1024, 1024}, m3_26 = {"jpg", 1024, 1024}, m3_27 = {"jpg", 1024, 1024}, m3_28 = {"jpg", 1024, 1024}, m3_29 = {"jpg", 1024, 1024}, m3_30 = {"jpg", 1024, 1024}, m3_31 = {"jpg", 1024, 1024}, m3p_1 = {"jpg", 1024, 1024}, m3p_2 = {"jpg", 1024, 1024}, m3p_3 = {"jpg", 1024, 1024}, m3p_4 = {"jpg", 1024, 1024}, m3p_5 = {"jpg", 1024, 1024}, m3p_6 = {"jpg", 1024, 1024}, m3p_7 = {"jpg", 1024, 1024}, m3p_8 = {"jpg", 1024, 1024}, map1 = {"jpg", 1024, 448}, map10 = {"jpg", 1024, 448}, map11 = {"jpg", 1024, 448}, map2 = {"jpg", 1024, 448}, map3 = {"jpg", 1024, 448}, map4 = {"jpg", 1024, 448}, map4moon = {"jpg", 1024, 448}, map5 = {"jpg", 1024, 448}, map6 = {"jpg", 1024, 448}, map7 = {"jpg", 1024, 448}, map8 = {"jpg", 1024, 448}, map9 = {"jpg", 1024, 448}, mw0 = {"png", 704, 504}, mw1 = {"png", 704, 504}, mw2 = {"png", 704, 504}, mw3 = {"png", 704, 504}, n22_thunder = {"ogg", 1, 1}, n22_whale = {"ogg", 1, 1}, n26_bells = {"ogg", 1, 1}, n26_snow = {"ogg", 1, 1}, n26_spark = {"ogg", 1, 1}, novacloud_ff505f = {"png", 288, 288}, nv_0 = {"png", 320, 320}, nv_1 = {"png", 400, 400}, nv_2 = {"png", 512, 512}, nv_3 = {"png", 560, 560}, ny_fir = {"png", 256, 320}, ny_flake1 = {"png", 128, 128}, ny_flake2 = {"png", 128, 128}, ny_glass = {"png", 512, 512}, ny_ice = {"png", 256, 256}, rift = {"png", 384, 384}, rime = {"png", 384, 384}, ringb_e8b07am40 = {"png", 1024, 240}, sc_drip = {"png", 64, 256}, sc_hole = {"png", 160, 160}, sc_iris = {"png", 384, 384}, sc_noise = {"png", 256, 256}, sc_pool = {"png", 1024, 192}, sc_shade = {"png", 640, 400}, sc_skin = {"png", 640, 400}, sc_slit = {"png", 256, 256}, sc_wet = {"png", 832, 520}, sc_white = {"png", 832, 520}, shade = {"png", 256, 256}, shards = {"png", 1024, 1024}, shell1 = {"png", 352, 352}, sky1 = {"png", 512, 224}, sky10 = {"png", 512, 224}, sky11 = {"png", 512, 224}, sky2 = {"png", 512, 224}, sky3 = {"png", 512, 224}, sky6 = {"png", 512, 224}, sky8 = {"png", 512, 224}, sky9 = {"png", 512, 224}, snowcap = {"png", 1024, 128}, sp_1 = {"png", 128, 512}, sp_2 = {"png", 128, 512}, sp_3 = {"png", 128, 512}, sp_4 = {"png", 128, 512}, stars0 = {"png", 1024, 1024}, stars1 = {"png", 1024, 1024}, sunbase1 = {"jpg", 1024, 448}, sunbase3 = {"jpg", 1024, 448}, sunhot1 = {"png", 640, 280}, sunhot3 = {"png", 640, 280}, sunrim = {"png", 320, 320}, t_band = {"png", 64, 16}, t_bead0 = {"png", 128, 128}, t_bead1 = {"png", 128, 128}, t_bead2 = {"png", 128, 128}, t_bill = {"png", 256, 114}, t_bokeh = {"png", 128, 128}, t_burst = {"png", 384, 384}, t_cloth = {"png", 128, 128}, t_crack = {"png", 512, 512}, t_crackhot = {"png", 512, 512}, t_drop = {"png", 128, 128}, t_enso = {"png", 384, 384}, t_flake = {"png", 256, 256}, t_flame = {"png", 768, 768}, t_flare = {"png", 256, 256}, t_foam = {"png", 384, 384}, t_gasflow = {"png", 64, 256}, t_glint = {"png", 64, 64}, t_glow = {"png", 128, 128}, t_grain = {"png", 128, 128}, t_grass = {"png", 256, 256}, t_leaf = {"png", 256, 256}, t_magic1 = {"png", 512, 512}, t_magic2 = {"png", 384, 384}, t_maple = {"png", 256, 256}, t_meadow = {"png", 256, 256}, t_mist = {"png", 256, 144}, t_mizzle = {"png", 512, 512}, t_orb = {"png", 128, 128}, t_paper = {"png", 32, 32}, t_petal = {"png", 128, 128}, t_pool0 = {"png", 256, 256}, t_pool1 = {"png", 256, 256}, t_pool2 = {"png", 256, 256}, t_rain = {"png", 256, 256}, t_ray = {"png", 256, 256}, t_rim0 = {"png", 256, 256}, t_rim1 = {"png", 256, 256}, t_rim2 = {"png", 256, 256}, t_ripple = {"png", 256, 256}, t_scale = {"png", 128, 128}, t_scan = {"png", 8, 8}, t_sheet = {"png", 64, 64}, t_smoke = {"png", 768, 768}, t_snow = {"png", 256, 256}, t_spark = {"png", 64, 64}, t_splash = {"png", 256, 256}, t_streak = {"png", 64, 64}, t_vignette = {"png", 256, 144}, t_void = {"png", 384, 384}, tg_birdl = {"png", 128, 256}, tg_birdr = {"png", 128, 256}, tg_dial = {"png", 256, 256}, tg_fadev = {"png", 64, 256}, tg_lock = {"png", 256, 256}, tg_portal = {"png", 384, 384}, tg_rhomb = {"png", 256, 256}, tg_ring = {"png", 256, 256}, tg_rune = {"png", 512, 512}, tg_soul = {"png", 128, 256}, tg_wire2 = {"png", 32, 16}, ts_clock = {"png", 768, 768}, tunnel1 = {"png", 352, 352}, wisp0 = {"png", 256, 256}, wisp1 = {"png", 256, 256}, x_arc = {"png", 768, 768}, x_boom = {"png", 1024, 1024}, x_cloud = {"png", 1024, 320}, x_edge = {"png", 928, 672}, x_edgeb = {"png", 928, 672}, x_orb = {"png", 640, 640}, x_qjet = {"png", 1024, 512}, x_qso = {"png", 1024, 1024}, x_ring = {"png", 768, 768}, x_rock1 = {"png", 1024, 1024}, x_rock2 = {"png", 768, 768}, x_sboom = {"ogg", 1, 1}, x_sfire = {"ogg", 1, 1}, x_skdial = {"png", 512, 512}, x_skgreat = {"png", 512, 512}, x_skhand = {"png", 512, 512}, x_skzone = {"png", 512, 512}, x_splash = {"png", 768, 768}, x_sstep = {"ogg", 1, 1}, x_swind = {"ogg", 1, 1}, x_torn = {"png", 832, 832}}
+AV.pack = {au_h0 = {"png", 256, 128}, au_h1 = {"png", 256, 128}, au_h2 = {"png", 256, 128}, au_h3 = {"png", 256, 128}, au_h4 = {"png", 256, 128}, au_h5 = {"png", 256, 128}, au_h6 = {"png", 256, 128}, au_h7 = {"png", 256, 128}, au_l0 = {"png", 640, 320}, au_l1 = {"png", 640, 320}, au_l2 = {"png", 640, 320}, au_l3 = {"png", 640, 320}, au_l4 = {"png", 640, 320}, au_l5 = {"png", 640, 320}, au_l6 = {"png", 640, 320}, au_l7 = {"png", 640, 320}, bank1 = {"png", 384, 150}, bank2 = {"png", 384, 150}, bhd_blue = {"png", 384, 384}, bhd_fire = {"png", 384, 384}, bhd_vio = {"png", 384, 384}, bhl_blue = {"png", 384, 384}, bhl_fire = {"png", 384, 384}, bhl_vio = {"png", 384, 384}, bl_head = {"png", 64, 128}, bl_run = {"png", 1024, 1024}, bl_splat1 = {"png", 768, 768}, bl_splat2 = {"png", 768, 768}, blob = {"png", 128, 128}, corona1 = {"png", 384, 384}, cs_arm = {"png", 640, 640}, cs_dust = {"png", 512, 512}, cs_eject = {"png", 1024, 1024}, cs_fall = {"png", 1024, 1024}, cs_gar = {"png", 1024, 512}, cs_halo = {"png", 640, 640}, cs_inner = {"png", 512, 512}, cs_lens = {"png", 640, 640}, cs_micro = {"png", 1024, 1024}, cs_orbit = {"png", 1024, 1024}, cs_outer = {"png", 640, 640}, cs_stars = {"png", 1024, 1024}, cur_edge = {"png", 512, 512}, cur_fill = {"png", 512, 512}, ev_ava = {"png", 256, 256}, ev_lid = {"png", 1024, 576}, ev_line = {"png", 768, 96}, ev_mark = {"png", 128, 128}, ev_ring = {"png", 640, 640}, fl_caust = {"png", 256, 256}, fl_wing_l = {"png", 192, 256}, fl_wing_r = {"png", 192, 256}, flame1 = {"png", 384, 384}, flow1 = {"png", 96, 384}, flow2 = {"png", 96, 384}, foot_bare = {"png", 128, 256}, foot_bareg = {"png", 128, 256}, foot_boot = {"png", 128, 256}, foot_bootg = {"png", 128, 256}, frost = {"png", 192, 192}, gull_l = {"png", 128, 192}, gull_r = {"png", 128, 192}, hd10_1 = {"jpg", 384, 384}, hd10_2 = {"jpg", 384, 384}, hd10_3 = {"jpg", 384, 384}, hd10_4 = {"jpg", 384, 384}, hd10_5 = {"jpg", 384, 384}, hd10_6 = {"jpg", 64, 64}, hd11_1 = {"jpg", 384, 384}, hd11_2 = {"jpg", 384, 384}, hd11_3 = {"jpg", 384, 384}, hd11_4 = {"jpg", 384, 384}, hd11_5 = {"jpg", 384, 384}, hd11_6 = {"jpg", 64, 64}, hd12_1 = {"jpg", 384, 384}, hd12_2 = {"jpg", 384, 384}, hd12_3 = {"jpg", 384, 384}, hd12_4 = {"jpg", 384, 384}, hd12_5 = {"jpg", 384, 384}, hd12_6 = {"jpg", 64, 64}, hd13_1 = {"jpg", 384, 384}, hd13_2 = {"jpg", 384, 384}, hd13_3 = {"jpg", 384, 384}, hd13_4 = {"jpg", 384, 384}, hd13_5 = {"jpg", 384, 384}, hd13_6 = {"jpg", 64, 64}, hd14_1 = {"jpg", 384, 384}, hd14_2 = {"jpg", 384, 384}, hd14_3 = {"jpg", 384, 384}, hd14_4 = {"jpg", 384, 384}, hd14_5 = {"jpg", 384, 384}, hd14_6 = {"jpg", 64, 64}, hd15_1 = {"jpg", 384, 384}, hd15_2 = {"jpg", 384, 384}, hd15_3 = {"jpg", 384, 384}, hd15_4 = {"jpg", 384, 384}, hd15_5 = {"jpg", 384, 384}, hd15_6 = {"jpg", 64, 64}, hd16_1 = {"jpg", 384, 384}, hd16_2 = {"jpg", 384, 384}, hd16_3 = {"jpg", 384, 384}, hd16_4 = {"jpg", 384, 384}, hd16_5 = {"jpg", 384, 384}, hd16_6 = {"jpg", 64, 64}, hd17_1 = {"jpg", 384, 384}, hd17_2 = {"jpg", 384, 384}, hd17_3 = {"jpg", 384, 384}, hd17_4 = {"jpg", 384, 384}, hd17_5 = {"jpg", 384, 384}, hd17_6 = {"jpg", 64, 64}, hd18_1 = {"jpg", 384, 384}, hd18_2 = {"jpg", 384, 384}, hd18_3 = {"jpg", 384, 384}, hd18_4 = {"jpg", 384, 384}, hd18_5 = {"jpg", 384, 384}, hd18_6 = {"jpg", 64, 64}, hd1_1 = {"jpg", 384, 384}, hd1_2 = {"jpg", 384, 384}, hd1_3 = {"jpg", 384, 384}, hd1_4 = {"jpg", 384, 384}, hd1_5 = {"jpg", 384, 384}, hd1_6 = {"jpg", 64, 64}, hd2_1 = {"jpg", 384, 384}, hd2_2 = {"jpg", 384, 384}, hd2_3 = {"jpg", 384, 384}, hd2_4 = {"jpg", 384, 384}, hd2_5 = {"jpg", 384, 384}, hd2_6 = {"jpg", 64, 64}, hd3_1 = {"jpg", 384, 384}, hd3_2 = {"jpg", 384, 384}, hd3_3 = {"jpg", 384, 384}, hd3_4 = {"jpg", 384, 384}, hd3_5 = {"jpg", 384, 384}, hd3_6 = {"jpg", 64, 64}, hd4_1 = {"jpg", 384, 384}, hd4_2 = {"jpg", 384, 384}, hd4_3 = {"jpg", 384, 384}, hd4_4 = {"jpg", 384, 384}, hd4_5 = {"jpg", 384, 384}, hd4_6 = {"jpg", 64, 64}, hd5_1 = {"jpg", 384, 384}, hd5_2 = {"jpg", 384, 384}, hd5_3 = {"jpg", 384, 384}, hd5_4 = {"jpg", 384, 384}, hd5_5 = {"jpg", 384, 384}, hd5_6 = {"jpg", 64, 64}, hd6_1 = {"jpg", 384, 384}, hd6_2 = {"jpg", 384, 384}, hd6_3 = {"jpg", 384, 384}, hd6_4 = {"jpg", 384, 384}, hd6_5 = {"jpg", 384, 384}, hd6_6 = {"jpg", 64, 64}, hd7_1 = {"jpg", 384, 384}, hd7_2 = {"jpg", 384, 384}, hd7_3 = {"jpg", 384, 384}, hd7_4 = {"jpg", 384, 384}, hd7_5 = {"jpg", 384, 384}, hd7_6 = {"jpg", 64, 64}, hd8_1 = {"jpg", 384, 384}, hd8_2 = {"jpg", 384, 384}, hd8_3 = {"jpg", 384, 384}, hd8_4 = {"jpg", 384, 384}, hd8_5 = {"jpg", 384, 384}, hd8_6 = {"jpg", 64, 64}, hd9_1 = {"jpg", 384, 384}, hd9_2 = {"jpg", 384, 384}, hd9_3 = {"jpg", 384, 384}, hd9_4 = {"jpg", 384, 384}, hd9_5 = {"jpg", 384, 384}, hd9_6 = {"jpg", 64, 64}, hit_crack = {"png", 512, 512}, hit_hot = {"png", 512, 512}, hit_lines = {"png", 256, 256}, hit_pow = {"png", 320, 320}, hit_slash = {"png", 256, 256}, hit_spike = {"png", 256, 256}, hit_star = {"png", 128, 128}, i22_code = {"ogg", 1, 1}, i22_cut = {"ogg", 1, 1}, i22_drone = {"ogg", 1, 1}, i22_glitch = {"ogg", 1, 1}, i22_jaw = {"ogg", 1, 1}, i22_lunge = {"ogg", 1, 1}, i22_rise = {"ogg", 1, 1}, i22_scream = {"ogg", 1, 1}, i22_stab = {"ogg", 1, 1}, icons = {"png", 512, 512}, k_flake = {"png", 256, 256}, k_hole_blue = {"png", 1024, 1024}, k_hole_fire = {"png", 1024, 1024}, k_hole_vio = {"png", 1024, 1024}, lamp11 = {"png", 448, 196}, lamp2 = {"png", 512, 224}, lamp6 = {"png", 448, 196}, lens1 = {"png", 352, 352}, m3_01 = {"jpg", 1024, 1024}, m3_02 = {"jpg", 1024, 1024}, m3_03 = {"jpg", 1024, 1024}, m3_04 = {"jpg", 1024, 1024}, m3_05 = {"jpg", 1024, 1024}, m3_06 = {"jpg", 1024, 1024}, m3_07 = {"jpg", 1024, 1024}, m3_08 = {"jpg", 1024, 1024}, m3_09 = {"jpg", 1024, 1024}, m3_10 = {"jpg", 1024, 1024}, m3_11 = {"jpg", 1024, 1024}, m3_12 = {"jpg", 1024, 1024}, m3_13 = {"jpg", 1024, 1024}, m3_14 = {"jpg", 1024, 1024}, m3_15 = {"jpg", 1024, 1024}, m3_16 = {"jpg", 1024, 1024}, m3_17 = {"jpg", 1024, 1024}, m3_18 = {"jpg", 1024, 1024}, m3_19 = {"jpg", 1024, 1024}, m3_20 = {"jpg", 1024, 1024}, m3_21 = {"jpg", 1024, 1024}, m3_22 = {"jpg", 1024, 1024}, m3_23 = {"jpg", 1024, 1024}, m3_24 = {"jpg", 1024, 1024}, m3_25 = {"jpg", 1024, 1024}, m3_26 = {"jpg", 1024, 1024}, m3_27 = {"jpg", 1024, 1024}, m3_28 = {"jpg", 1024, 1024}, m3_29 = {"jpg", 1024, 1024}, m3_30 = {"jpg", 1024, 1024}, m3_31 = {"jpg", 1024, 1024}, m3p_1 = {"jpg", 1024, 1024}, m3p_2 = {"jpg", 1024, 1024}, m3p_3 = {"jpg", 1024, 1024}, m3p_4 = {"jpg", 1024, 1024}, m3p_5 = {"jpg", 1024, 1024}, m3p_6 = {"jpg", 1024, 1024}, m3p_7 = {"jpg", 1024, 1024}, m3p_8 = {"jpg", 1024, 1024}, map1 = {"jpg", 1024, 448}, map10 = {"jpg", 1024, 448}, map11 = {"jpg", 1024, 448}, map2 = {"jpg", 1024, 448}, map3 = {"jpg", 1024, 448}, map4 = {"jpg", 1024, 448}, map4moon = {"jpg", 1024, 448}, map5 = {"jpg", 1024, 448}, map6 = {"jpg", 1024, 448}, map7 = {"jpg", 1024, 448}, map8 = {"jpg", 1024, 448}, map9 = {"jpg", 1024, 448}, mw0 = {"png", 704, 504}, mw1 = {"png", 704, 504}, mw2 = {"png", 704, 504}, mw3 = {"png", 704, 504}, n22_thunder = {"ogg", 1, 1}, n22_whale = {"ogg", 1, 1}, n26_bells = {"ogg", 1, 1}, n26_snow = {"ogg", 1, 1}, n26_spark = {"ogg", 1, 1}, novacloud_ff505f = {"png", 288, 288}, nv_0 = {"png", 320, 320}, nv_1 = {"png", 400, 400}, nv_2 = {"png", 512, 512}, nv_3 = {"png", 560, 560}, ny_fir = {"png", 256, 320}, ny_flake1 = {"png", 128, 128}, ny_flake2 = {"png", 128, 128}, ny_glass = {"png", 512, 512}, ny_ice = {"png", 256, 256}, rift = {"png", 384, 384}, rime = {"png", 384, 384}, ringb_e8b07am40 = {"png", 1024, 240}, sc_drip = {"png", 64, 256}, sc_hole = {"png", 160, 160}, sc_iris = {"png", 384, 384}, sc_noise = {"png", 256, 256}, sc_pool = {"png", 1024, 192}, sc_shade = {"png", 640, 400}, sc_skin = {"png", 640, 400}, sc_slit = {"png", 256, 256}, sc_wet = {"png", 832, 520}, sc_white = {"png", 832, 520}, shade = {"png", 256, 256}, shards = {"png", 1024, 1024}, shell1 = {"png", 352, 352}, sky1 = {"png", 512, 224}, sky10 = {"png", 512, 224}, sky11 = {"png", 512, 224}, sky2 = {"png", 512, 224}, sky3 = {"png", 512, 224}, sky6 = {"png", 512, 224}, sky8 = {"png", 512, 224}, sky9 = {"png", 512, 224}, snowcap = {"png", 1024, 128}, sp_1 = {"png", 128, 512}, sp_2 = {"png", 128, 512}, sp_3 = {"png", 128, 512}, sp_4 = {"png", 128, 512}, stars0 = {"png", 1024, 1024}, stars1 = {"png", 1024, 1024}, sunbase1 = {"jpg", 1024, 448}, sunbase3 = {"jpg", 1024, 448}, sunhot1 = {"png", 640, 280}, sunhot3 = {"png", 640, 280}, sunrim = {"png", 320, 320}, t_band = {"png", 64, 16}, t_bead0 = {"png", 128, 128}, t_bead1 = {"png", 128, 128}, t_bead2 = {"png", 128, 128}, t_bill = {"png", 256, 114}, t_bokeh = {"png", 128, 128}, t_burst = {"png", 384, 384}, t_cloth = {"png", 128, 128}, t_crack = {"png", 512, 512}, t_crackhot = {"png", 512, 512}, t_drop = {"png", 128, 128}, t_enso = {"png", 384, 384}, t_flake = {"png", 256, 256}, t_flame = {"png", 768, 768}, t_flare = {"png", 256, 256}, t_foam = {"png", 384, 384}, t_gasflow = {"png", 64, 256}, t_glint = {"png", 64, 64}, t_glow = {"png", 128, 128}, t_grain = {"png", 128, 128}, t_grass = {"png", 256, 256}, t_leaf = {"png", 256, 256}, t_magic1 = {"png", 512, 512}, t_magic2 = {"png", 384, 384}, t_maple = {"png", 256, 256}, t_meadow = {"png", 256, 256}, t_mist = {"png", 256, 144}, t_mizzle = {"png", 512, 512}, t_orb = {"png", 128, 128}, t_paper = {"png", 32, 32}, t_petal = {"png", 128, 128}, t_pool0 = {"png", 256, 256}, t_pool1 = {"png", 256, 256}, t_pool2 = {"png", 256, 256}, t_rain = {"png", 256, 256}, t_ray = {"png", 256, 256}, t_rim0 = {"png", 256, 256}, t_rim1 = {"png", 256, 256}, t_rim2 = {"png", 256, 256}, t_ripple = {"png", 256, 256}, t_scale = {"png", 128, 128}, t_scan = {"png", 8, 8}, t_sheet = {"png", 64, 64}, t_smoke = {"png", 768, 768}, t_snow = {"png", 256, 256}, t_spark = {"png", 64, 64}, t_splash = {"png", 256, 256}, t_streak = {"png", 64, 64}, t_vignette = {"png", 256, 144}, t_void = {"png", 384, 384}, tg_birdl = {"png", 128, 256}, tg_birdr = {"png", 128, 256}, tg_dial = {"png", 256, 256}, tg_fadev = {"png", 64, 256}, tg_lock = {"png", 256, 256}, tg_portal = {"png", 384, 384}, tg_rhomb = {"png", 256, 256}, tg_ring = {"png", 256, 256}, tg_rune = {"png", 512, 512}, tg_soul = {"png", 128, 256}, tg_wire2 = {"png", 32, 16}, ts_clock = {"png", 768, 768}, tunnel1 = {"png", 352, 352}, wisp0 = {"png", 256, 256}, wisp1 = {"png", 256, 256}, x_arc = {"png", 768, 768}, x_boom = {"png", 1024, 1024}, x_cloud = {"png", 1024, 320}, x_deer = {"png", 1024, 1024}, x_edge = {"png", 928, 672}, x_edgeb = {"png", 928, 672}, x_orb = {"png", 640, 640}, x_qjet = {"png", 1024, 512}, x_qso = {"png", 1024, 1024}, x_ring = {"png", 768, 768}, x_rock1 = {"png", 1024, 1024}, x_rock2 = {"png", 768, 768}, x_sboom = {"ogg", 1, 1}, x_sfire = {"ogg", 1, 1}, x_skdial = {"png", 512, 512}, x_skgreat = {"png", 512, 512}, x_skhand = {"png", 512, 512}, x_skzone = {"png", 512, 512}, x_sled = {"png", 1024, 1024}, x_splash = {"png", 768, 768}, x_sstep = {"ogg", 1, 1}, x_swind = {"ogg", 1, 1}, x_torn = {"png", 832, 832}, x_tree = {"png", 1024, 1024}, x_treel = {"png", 1024, 1024}, x_wheel = {"png", 768, 768}, x_wseg = {"png", 768, 768}}
 pcall(AV.menuArt)
 
 -- все функции на месте: включаем последний конфиг
