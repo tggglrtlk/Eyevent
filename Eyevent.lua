@@ -9803,6 +9803,7 @@ function AV.buildMenu()
 			local draw
 			local function stop(quiet)
 				if c then
+					view.reelDrop()
 					c:Disconnect()
 					c = nil
 					g:Destroy()
@@ -9944,10 +9945,51 @@ function AV.buildMenu()
 			end
 		end
 		-- всё готовим заранее: картинки и звук должны появиться в один кадр
+		-- КИНО: сцена с глазом и шипами посчитана заранее в настоящем 3D, 62 кадра. На телефоне кадры мельче, чтобы не забить память.
+		-- Не успели загрузиться или устройство слабое - показываем запасную сцену из картинок
+		local REEL = {rate = 12, last = 61, stab = {0.62, 1.0, 1.34, 1.62, 1.88, 2.12, 4.42}}
+		local function reelReady()
+			local q = view.reel
+			if not q then
+				return true
+			end
+			for i = 1, q.n do
+				if not q.ids[i] or not q.pics[i].IsLoaded then
+					return false
+				end
+			end
+			q.ok = true
+			return true
+		end
+		local function reelLoad()
+			view.reelDrop()
+			if perf.low or not AV.packHas(IS_PHONE and "m3p_1" or "m3_01") then
+				return
+			end
+			local q = IS_PHONE and {name = "m3p_%d", n = 8, w = 512, h = 256, cols = 2, rows = 4, ids = {}, pics = {}} or {name = "m3_%02d", n = 31, w = 1024, h = 512, cols = 1, rows = 2, ids = {}, pics = {}}
+			q.per = q.cols * q.rows
+			-- держим все листы в углу почти прозрачными: тогда Roblox загрузит их заранее и кадры не мигнут
+			q.hold = frame(gui, {Name = "Reel", Size = UDim2.fromOffset(2, 2), Position = UDim2.fromOffset(0, 0), BackgroundTransparency = 1})
+			for i = 1, q.n do
+				q.pics[i] = new("ImageLabel", {BackgroundTransparency = 1, ImageTransparency = 0.99, Size = UDim2.fromOffset(2, 2)}, q.hold)
+				AV.unpack(q.name:format(i), function(id)
+					q.ids[i] = id
+					q.pics[i].Image = id
+				end)
+			end
+			view.reel = q
+		end
+		function view.reelDrop()
+			if view.reel then
+				view.reel.hold:Destroy()
+				view.reel = nil
+			end
+		end
 		function view.arm(done)
 			if ThemeMod.v.Intro == 3 then
 				return done()
 			end
+			reelLoad()
 			task.spawn(function()
 				local need = {"sc_white", "sc_skin", "sc_iris", "sc_slit", "sc_drip", "sc_pool", "sc_noise", "bl_run", "bl_head", "bl_splat1", "bl_splat2", "sp_1", "sp_2", "sp_3", "sp_4", "sc_shade", "sc_wet", "sc_hole"}
 				local left = #need
@@ -9997,7 +10039,7 @@ function AV.buildMenu()
 					end
 				end
 				local t0 = os.clock()
-				while os.clock() - t0 < 5 and not AV.gone and (left > 0 or cook > 0 or voice.scream and voice.scream.SoundId ~= "" and not voice.scream.IsLoaded) do
+				while os.clock() - t0 < (view.reel and 9 or 5) and not AV.gone and (not reelReady() or left > 0 or cook > 0 or voice.scream and voice.scream.SoundId ~= "" and not voice.scream.IsLoaded) do
 					task.wait()
 				end
 				if not AV.gone then
@@ -10112,9 +10154,12 @@ function AV.buildMenu()
 			local dim = AV.skin(new("ImageLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ImageTransparency = 1, ImageColor3 = BLACK, ZIndex = 0}, bg), "vignette")
 			local eye = Scary(bg)
 			eye.hold.ZIndex = 3
+			local reel = view.reel and view.reel.ok and view.reel or nil
+			local film = reel and new("ImageLabel", {Name = "Film", BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 4, Visible = false, ImageRectSize = Vector2.new(reel.w, reel.h)}, bg)
+			local shown, stabbed, punch = -1, 0, 0
 			-- струйки из-под нижнего века: место по ширине глаза, длина, когда потекла
 			local tears = {}
-			for i, q in ipairs({{-0.3, 0.20, 0.5}, {-0.19, 0.42, 0.15}, {-0.07, 0.30, 0.9}, {0.035, 0.52, 0.3}, {0.13, 0.26, 1.2}, {0.225, 0.40, 0.6}, {0.31, 0.17, 1}}) do
+			for i, q in ipairs(film and {} or {{-0.3, 0.20, 0.5}, {-0.19, 0.42, 0.15}, {-0.07, 0.30, 0.9}, {0.035, 0.52, 0.3}, {0.13, 0.26, 1.2}, {0.225, 0.40, 0.6}, {0.31, 0.17, 1}}) do
 				local y = 0.255 * (1 - math.abs((q[1] * 2 / 0.8) - 0.08) ^ 2.3) ^ 0.9 / 0.625 / 2
 				tears[i] = {x = q[1], y = 0.5 + y * 0.985, long = q[2], at = q[3], l = Drip(eye.hold, 8)}
 			end
@@ -10132,7 +10177,7 @@ function AV.buildMenu()
 			end
 			-- брызги на стекле: где, насколько большие и когда прилетают
 			local splats = {}
-			for i, q in ipairs({{0.14, 0.24, 0.62, 0.42}, {0.88, 0.74, 0.7, T.red - T.hit + 0.05}}) do
+			for i, q in ipairs(film and {} or {{0.14, 0.24, 0.62, 0.42}, {0.88, 0.74, 0.7, T.red - T.hit + 0.05}}) do
 				splats[i] = {l = pic("bl_splat" .. (i % 2 + 1), {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(q[1], q[2]), Rotation = rnd(0, 360), ZIndex = 5, Visible = false}), w = v.Y * q[3], at = q[4], y = q[2], x = q[1]}
 			end
 			local size = math.min(v.Y * 0.118, v.X * 0.94 / 9.2)
@@ -10149,7 +10194,7 @@ function AV.buildMenu()
 			end
 			-- остальные глаза ждут своей очереди
 			local crowd = {}
-			for i, q in ipairs({{0.12, 0.2, 0.3, -14}, {0.88, 0.24, 0.27, 12}, {0.17, 0.78, 0.25, 9}, {0.85, 0.76, 0.32, -10}, {0.32, 0.1, 0.17, 20}, {0.68, 0.09, 0.19, -18}, {0.05, 0.5, 0.2, 30}, {0.95, 0.52, 0.18, -26}, {0.38, 0.92, 0.2, -6}, {0.63, 0.93, 0.18, 8}, {0.27, 0.42, 0.13, 40}, {0.74, 0.45, 0.13, -38}, {0.5, 0.05, 0.12, 4}}) do
+			for i, q in ipairs(film and {} or {{0.12, 0.2, 0.3, -14}, {0.88, 0.24, 0.27, 12}, {0.17, 0.78, 0.25, 9}, {0.85, 0.76, 0.32, -10}, {0.32, 0.1, 0.17, 20}, {0.68, 0.09, 0.19, -18}, {0.05, 0.5, 0.2, 30}, {0.95, 0.52, 0.18, -26}, {0.38, 0.92, 0.2, -6}, {0.63, 0.93, 0.18, 8}, {0.27, 0.42, 0.13, 40}, {0.74, 0.45, 0.13, -38}, {0.5, 0.05, 0.12, 4}}) do
 				if not low or i <= 8 then
 					local e = Scary(bg)
 					e.hold.ZIndex = 4
@@ -10188,15 +10233,15 @@ function AV.buildMenu()
 			end
 			-- капли, которые вылетают из раны
 			local drops = {}
-			for i = 1, low and 10 or 26 do
+			for i = 1, film and 0 or low and 10 or 26 do
 				local f = frame(bg, {BackgroundColor3 = i % 3 == 0 and RGB(150, 8, 10) or RGB(104, 0, 4), BackgroundTransparency = 0, AnchorPoint = Vector2.new(0.5, 0.5), Visible = false, ZIndex = 7})
 				corner(f, 30)
 				drops[i] = {f = f, t = 9}
 			end
-			do
+			if not film then
 				local span = (T.red - T.hit) / 2.33
 				-- откуда бьёт, куда в глаз (доли его ширины от середины), толщина, когда
-				for i, q in ipairs({{4, 0.36, -0.265, 0.0, 0.150, 0.62}, {2, 0.7, 0.262, 0.03, 0.160, 0.86}, {1, 0.8, 0.115, -0.098, 0.135, 1.22}, {3, 0.13, -0.128, 0.078, 0.150, 1.38}, {1, 0.2, -0.16, -0.085, 0.130, 1.7}, {3, 0.88, 0.165, 0.074, 0.145, 1.82}, {2, 0.18, 0.325, -0.03, 0.125, 2.04}}) do
+				for i, q in ipairs({{4, 0.36, -0.265, 0.0, 0.150, 0.6}, {2, 0.7, 0.262, 0.03, 0.160, 0.98}, {1, 0.8, 0.115, -0.098, 0.135, 1.32}, {3, 0.13, -0.128, 0.078, 0.150, 1.6}, {1, 0.2, -0.16, -0.085, 0.130, 1.86}, {3, 0.88, 0.165, 0.074, 0.145, 2.1}}) do
 					if not low or i <= 5 then
 						local hold = eye.hold
 						local w = {base = edgeAt(q[1], q[2]), x = q[3], y = q[4], wide = v.Y * q[5], at = T.hit + q[6] * span, ext = 0, vel = 0, l = horn(6)}
@@ -10354,7 +10399,7 @@ function AV.buildMenu()
 							q.l.Visible = false
 						end
 					end
-					eye.hold.Visible = true
+					eye.hold.Visible = not film
 					say_("scream")
 					beat = t + 0.85
 				elseif stage == 1 and t >= T.red then
@@ -10395,7 +10440,7 @@ function AV.buildMenu()
 					pulse *= exp(-dt * 7)
 					-- врезка?
 					local cut
-					for i, q in ipairs(CUTS) do
+					for i, q in ipairs(film and {} or CUTS) do
 						if t >= q[1] and t < q[1] + q[2] then
 							cut = q
 							if cutNow ~= i then
@@ -10455,6 +10500,31 @@ function AV.buildMenu()
 						end
 					end
 					eye.hold.Position, eye.hold.Rotation = UDim2.new(0.5, ox, cy, oy), tilt
+					if film then
+						-- какое место кино сейчас: обе части растянуты под длину показа, поэтому быстрая заставка просто идёт быстрее
+						local m = t < T.red and since / (T.red - T.hit) * 2.33 or 2.33 + (t - T.red) / (T.black - T.red) * 2.85
+						local n = math.clamp(math.floor(m * REEL.rate + 0.5), 0, REEL.last)
+						if n ~= shown then
+							shown = n
+							local id = reel.ids[n // reel.per + 1]
+							if film.Image ~= id then
+								film.Image = id
+							end
+							local at = n % reel.per
+							film.ImageRectOffset = Vector2.new(at % reel.cols * reel.w, at // reel.cols * reel.h)
+							film.Visible = true
+						end
+						while REEL.stab[stabbed + 1] and m >= REEL.stab[stabbed + 1] - 0.04 do
+							stabbed += 1
+							punch = stabbed == 7 and 1.8 or 1
+							say_("stab", stabbed == 7 and 0.7 or 0.9 + 0.25 * math.random(), stabbed == 7 and 1.3 or 0.85)
+						end
+						punch *= exp(-dt * 8)
+						-- экран толкает от удара и чуть подаётся на сердце
+						local z = math.max(v.Y, v.X / 2) * (1.035 + 0.05 * punch + 0.012 * pulse)
+						film.Size = UDim2.fromOffset(z * 2, z)
+						film.Position = UDim2.new(0.5, jit(2) * v.Y * 0.012 * punch, 0.5, jit(3) * v.Y * 0.012 * punch)
+					end
 					-- шипы
 					local deepen = math.clamp((t - T.red) / (T.lunge - T.red), 0, 1)
 					local shut = stage == 3 and math.clamp((fall - 0.3) / 0.62, 0, 1) ^ 2.6 or 0
@@ -10607,7 +10677,7 @@ function AV.buildMenu()
 					end
 					-- надпись: ровная, под глазом. На помехах из-под неё вылезают красный и голубой
 					local jam = since < 0.35 and 1 or math.max(0, math.noise(f * 0.9, 4.4) - 0.22) * 2.4
-					local wy = math.min(v.Y * 0.84, 0.37 * v.Y + big * 0.29 + size * 0.5)
+					local wy = film and v.Y * 0.875 or math.min(v.Y * 0.84, 0.37 * v.Y + big * 0.29 + size * 0.5) -- в кино надпись ниже, чтобы не закрывать глаз
 					for i, l in ipairs(words) do
 						l.Visible = not cut and stage < 3 and (i == 3 or jam > 0.05)
 						local side = i == 1 and -1 or i == 2 and 1 or 0
@@ -12206,8 +12276,10 @@ do
 					inst.Squash = ns(0)
 				end
 				if MAKE[name] and MAKE[name][5] and prop == "Texture" and inst:IsA("ParticleEmitter") then
-					inst.FlipbookLayout = Enum.ParticleFlipbookLayout.Grid2x2
-					inst.FlipbookMode, inst.FlipbookFramerate, inst.FlipbookStartRandom = Enum.ParticleFlipbookMode.Loop, NumberRange.new(0), true
+					-- дым и огонь живые: 16 кадров по кругу, клубы переворачиваются, языки тянутся вверх
+					local live = AV.pack and AV.pack["t_" .. name] and (name == "smoke" and {7, 12} or name == "flame" and {13, 19})
+					inst.FlipbookLayout = live and Enum.ParticleFlipbookLayout.Grid4x4 or Enum.ParticleFlipbookLayout.Grid2x2
+					inst.FlipbookMode, inst.FlipbookFramerate, inst.FlipbookStartRandom = Enum.ParticleFlipbookMode.Loop, live and NumberRange.new(live[1], live[2]) or NumberRange.new(0), true
 				end
 			end)
 		end
@@ -50480,17 +50552,25 @@ do
 	end)
 	local ids, line = {}, {}
 	-- картинки могут лежать отдельным файлом. Его читаем, только если какой-то картинки ещё нет в папке
-	local box_
+	-- Кадры заставки (m3...) лежат в третьем файле, movie.lua
+	local box_ = {}
 	function AV.packData(name)
-		if box_ == nil then
-			box_ = false
+		local from = name:sub(1, 2) == "m3" and "EyeventMovie" or "EyeventPictures"
+		if box_[from] == nil then
+			box_[from] = false
 			local g = type(getgenv) == "function" and getgenv() or _G
-			if type(g.EyeventPictures) == "function" then
-				local ok, t = pcall(g.EyeventPictures)
-				box_ = ok and type(t) == "table" and t or false
+			if type(g[from]) == "function" then
+				local ok, t = pcall(g[from])
+				box_[from] = ok and type(t) == "table" and t or false
 			end
 		end
-		return box_ and box_[name] and box_[name][4] or nil
+		local t = box_[from]
+		return t and t[name] and t[name][4] or nil
+	end
+	-- картинка точно есть: уже в папке или в скачанном файле
+	function AV.packHas(name)
+		local q = AV.pack and AV.pack[name]
+		return q ~= nil and AV.fs.ok and (q[4] ~= nil or AV.fs.has("cache/p18_" .. name .. "." .. q[1]) or AV.packData(name) ~= nil)
 	end
 	-- через полминуты после запуска спокойно раскладываем по папке всё остальное, по одной картинке. Дальше большой файл уже не нужен
 	task.delay(30, function()
@@ -50502,16 +50582,14 @@ do
 				return
 			end
 			local file = "cache/p18_" .. name .. "." .. q[1]
-			if not q[4] and not AV.fs.has(file) then
-				if box_ == false then
-					break
-				end
+			local alien = name:sub(1, 2) == "m3" and (name:sub(1, 3) == "m3p") ~= AV.IS_PHONE -- кадры для другого устройства не нужны
+			if not q[4] and not alien and not AV.fs.has(file) and AV.packData(name) then
 				line[#line + 1] = {file, q, function() end, name}
 				task.wait(0.12)
 			end
 		end
 		task.wait(1)
-		box_ = nil -- память освободили; понадобится снова - прочитаем ещё раз
+		box_ = {} -- память освободили; понадобится снова - прочитаем ещё раз
 	end)
 	-- true, если картинка есть в наборе. put(id, w, h) зовём сразу или через кадр-другой
 	function AV.unpack(name, put)
@@ -50557,7 +50635,7 @@ do
 	end)
 end
 -- Список картинок. Сами они лежат в pictures.lua и читаются, только если их ещё нет в папке
-AV.pack = {au_h0 = {"png", 256, 128}, au_h1 = {"png", 256, 128}, au_h2 = {"png", 256, 128}, au_h3 = {"png", 256, 128}, au_h4 = {"png", 256, 128}, au_h5 = {"png", 256, 128}, au_h6 = {"png", 256, 128}, au_h7 = {"png", 256, 128}, au_l0 = {"png", 640, 320}, au_l1 = {"png", 640, 320}, au_l2 = {"png", 640, 320}, au_l3 = {"png", 640, 320}, au_l4 = {"png", 640, 320}, au_l5 = {"png", 640, 320}, au_l6 = {"png", 640, 320}, au_l7 = {"png", 640, 320}, bank1 = {"png", 384, 150}, bank2 = {"png", 384, 150}, bhd_blue = {"png", 384, 384}, bhd_fire = {"png", 384, 384}, bhd_vio = {"png", 384, 384}, bhl_blue = {"png", 384, 384}, bhl_fire = {"png", 384, 384}, bhl_vio = {"png", 384, 384}, bl_head = {"png", 64, 128}, bl_run = {"png", 1024, 1024}, bl_splat1 = {"png", 768, 768}, bl_splat2 = {"png", 768, 768}, blob = {"png", 128, 128}, corona1 = {"png", 384, 384}, cs_arm = {"png", 640, 640}, cs_dust = {"png", 512, 512}, cs_eject = {"png", 1024, 1024}, cs_fall = {"png", 1024, 1024}, cs_gar = {"png", 1024, 512}, cs_halo = {"png", 640, 640}, cs_inner = {"png", 512, 512}, cs_lens = {"png", 640, 640}, cs_micro = {"png", 1024, 1024}, cs_orbit = {"png", 1024, 1024}, cs_outer = {"png", 640, 640}, cs_stars = {"png", 1024, 1024}, cur_edge = {"png", 512, 512}, cur_fill = {"png", 512, 512}, ev_ava = {"png", 256, 256}, ev_lid = {"png", 1024, 576}, ev_line = {"png", 768, 96}, ev_mark = {"png", 128, 128}, ev_ring = {"png", 640, 640}, fl_caust = {"png", 256, 256}, fl_wing_l = {"png", 192, 256}, fl_wing_r = {"png", 192, 256}, flame1 = {"png", 384, 384}, flow1 = {"png", 96, 384}, flow2 = {"png", 96, 384}, foot_bare = {"png", 128, 256}, foot_bareg = {"png", 128, 256}, foot_boot = {"png", 128, 256}, foot_bootg = {"png", 128, 256}, frost = {"png", 192, 192}, gull_l = {"png", 128, 192}, gull_r = {"png", 128, 192}, hd10_1 = {"jpg", 384, 384}, hd10_2 = {"jpg", 384, 384}, hd10_3 = {"jpg", 384, 384}, hd10_4 = {"jpg", 384, 384}, hd10_5 = {"jpg", 384, 384}, hd10_6 = {"jpg", 64, 64}, hd11_1 = {"jpg", 384, 384}, hd11_2 = {"jpg", 384, 384}, hd11_3 = {"jpg", 384, 384}, hd11_4 = {"jpg", 384, 384}, hd11_5 = {"jpg", 384, 384}, hd11_6 = {"jpg", 64, 64}, hd12_1 = {"jpg", 384, 384}, hd12_2 = {"jpg", 384, 384}, hd12_3 = {"jpg", 384, 384}, hd12_4 = {"jpg", 384, 384}, hd12_5 = {"jpg", 384, 384}, hd12_6 = {"jpg", 64, 64}, hd13_1 = {"jpg", 384, 384}, hd13_2 = {"jpg", 384, 384}, hd13_3 = {"jpg", 384, 384}, hd13_4 = {"jpg", 384, 384}, hd13_5 = {"jpg", 384, 384}, hd13_6 = {"jpg", 64, 64}, hd14_1 = {"jpg", 384, 384}, hd14_2 = {"jpg", 384, 384}, hd14_3 = {"jpg", 384, 384}, hd14_4 = {"jpg", 384, 384}, hd14_5 = {"jpg", 384, 384}, hd14_6 = {"jpg", 64, 64}, hd15_1 = {"jpg", 384, 384}, hd15_2 = {"jpg", 384, 384}, hd15_3 = {"jpg", 384, 384}, hd15_4 = {"jpg", 384, 384}, hd15_5 = {"jpg", 384, 384}, hd15_6 = {"jpg", 64, 64}, hd16_1 = {"jpg", 384, 384}, hd16_2 = {"jpg", 384, 384}, hd16_3 = {"jpg", 384, 384}, hd16_4 = {"jpg", 384, 384}, hd16_5 = {"jpg", 384, 384}, hd16_6 = {"jpg", 64, 64}, hd17_1 = {"jpg", 384, 384}, hd17_2 = {"jpg", 384, 384}, hd17_3 = {"jpg", 384, 384}, hd17_4 = {"jpg", 384, 384}, hd17_5 = {"jpg", 384, 384}, hd17_6 = {"jpg", 64, 64}, hd18_1 = {"jpg", 384, 384}, hd18_2 = {"jpg", 384, 384}, hd18_3 = {"jpg", 384, 384}, hd18_4 = {"jpg", 384, 384}, hd18_5 = {"jpg", 384, 384}, hd18_6 = {"jpg", 64, 64}, hd1_1 = {"jpg", 384, 384}, hd1_2 = {"jpg", 384, 384}, hd1_3 = {"jpg", 384, 384}, hd1_4 = {"jpg", 384, 384}, hd1_5 = {"jpg", 384, 384}, hd1_6 = {"jpg", 64, 64}, hd2_1 = {"jpg", 384, 384}, hd2_2 = {"jpg", 384, 384}, hd2_3 = {"jpg", 384, 384}, hd2_4 = {"jpg", 384, 384}, hd2_5 = {"jpg", 384, 384}, hd2_6 = {"jpg", 64, 64}, hd3_1 = {"jpg", 384, 384}, hd3_2 = {"jpg", 384, 384}, hd3_3 = {"jpg", 384, 384}, hd3_4 = {"jpg", 384, 384}, hd3_5 = {"jpg", 384, 384}, hd3_6 = {"jpg", 64, 64}, hd4_1 = {"jpg", 384, 384}, hd4_2 = {"jpg", 384, 384}, hd4_3 = {"jpg", 384, 384}, hd4_4 = {"jpg", 384, 384}, hd4_5 = {"jpg", 384, 384}, hd4_6 = {"jpg", 64, 64}, hd5_1 = {"jpg", 384, 384}, hd5_2 = {"jpg", 384, 384}, hd5_3 = {"jpg", 384, 384}, hd5_4 = {"jpg", 384, 384}, hd5_5 = {"jpg", 384, 384}, hd5_6 = {"jpg", 64, 64}, hd6_1 = {"jpg", 384, 384}, hd6_2 = {"jpg", 384, 384}, hd6_3 = {"jpg", 384, 384}, hd6_4 = {"jpg", 384, 384}, hd6_5 = {"jpg", 384, 384}, hd6_6 = {"jpg", 64, 64}, hd7_1 = {"jpg", 384, 384}, hd7_2 = {"jpg", 384, 384}, hd7_3 = {"jpg", 384, 384}, hd7_4 = {"jpg", 384, 384}, hd7_5 = {"jpg", 384, 384}, hd7_6 = {"jpg", 64, 64}, hd8_1 = {"jpg", 384, 384}, hd8_2 = {"jpg", 384, 384}, hd8_3 = {"jpg", 384, 384}, hd8_4 = {"jpg", 384, 384}, hd8_5 = {"jpg", 384, 384}, hd8_6 = {"jpg", 64, 64}, hd9_1 = {"jpg", 384, 384}, hd9_2 = {"jpg", 384, 384}, hd9_3 = {"jpg", 384, 384}, hd9_4 = {"jpg", 384, 384}, hd9_5 = {"jpg", 384, 384}, hd9_6 = {"jpg", 64, 64}, hit_crack = {"png", 512, 512}, hit_hot = {"png", 512, 512}, hit_lines = {"png", 256, 256}, hit_pow = {"png", 320, 320}, hit_slash = {"png", 256, 256}, hit_spike = {"png", 256, 256}, hit_star = {"png", 128, 128}, i22_code = {"ogg", 1, 1}, i22_cut = {"ogg", 1, 1}, i22_drone = {"ogg", 1, 1}, i22_glitch = {"ogg", 1, 1}, i22_jaw = {"ogg", 1, 1}, i22_lunge = {"ogg", 1, 1}, i22_rise = {"ogg", 1, 1}, i22_scream = {"ogg", 1, 1}, i22_stab = {"ogg", 1, 1}, icons = {"png", 512, 512}, k_flake = {"png", 256, 256}, k_hole_blue = {"png", 1024, 1024}, k_hole_fire = {"png", 1024, 1024}, k_hole_vio = {"png", 1024, 1024}, lamp11 = {"png", 448, 196}, lamp2 = {"png", 512, 224}, lamp6 = {"png", 448, 196}, lens1 = {"png", 352, 352}, map1 = {"jpg", 1024, 448}, map10 = {"jpg", 1024, 448}, map11 = {"jpg", 1024, 448}, map2 = {"jpg", 1024, 448}, map3 = {"jpg", 1024, 448}, map4 = {"jpg", 1024, 448}, map4moon = {"jpg", 1024, 448}, map5 = {"jpg", 1024, 448}, map6 = {"jpg", 1024, 448}, map7 = {"jpg", 1024, 448}, map8 = {"jpg", 1024, 448}, map9 = {"jpg", 1024, 448}, mw0 = {"png", 704, 504}, mw1 = {"png", 704, 504}, mw2 = {"png", 704, 504}, mw3 = {"png", 704, 504}, n22_thunder = {"ogg", 1, 1}, n22_whale = {"ogg", 1, 1}, n26_bells = {"ogg", 1, 1}, n26_snow = {"ogg", 1, 1}, n26_spark = {"ogg", 1, 1}, novacloud_ff505f = {"png", 288, 288}, nv_0 = {"png", 320, 320}, nv_1 = {"png", 400, 400}, nv_2 = {"png", 512, 512}, nv_3 = {"png", 560, 560}, ny_fir = {"png", 256, 320}, ny_flake1 = {"png", 128, 128}, ny_flake2 = {"png", 128, 128}, ny_glass = {"png", 512, 512}, ny_ice = {"png", 256, 256}, rift = {"png", 384, 384}, rime = {"png", 384, 384}, ringb_e8b07am40 = {"png", 1024, 240}, sc_drip = {"png", 64, 256}, sc_hole = {"png", 160, 160}, sc_iris = {"png", 384, 384}, sc_noise = {"png", 256, 256}, sc_pool = {"png", 1024, 192}, sc_shade = {"png", 640, 400}, sc_skin = {"png", 640, 400}, sc_slit = {"png", 256, 256}, sc_wet = {"png", 832, 520}, sc_white = {"png", 832, 520}, shade = {"png", 256, 256}, shards = {"png", 1024, 1024}, shell1 = {"png", 352, 352}, sky1 = {"png", 512, 224}, sky10 = {"png", 512, 224}, sky11 = {"png", 512, 224}, sky2 = {"png", 512, 224}, sky3 = {"png", 512, 224}, sky6 = {"png", 512, 224}, sky8 = {"png", 512, 224}, sky9 = {"png", 512, 224}, snowcap = {"png", 1024, 128}, sp_1 = {"png", 128, 512}, sp_2 = {"png", 128, 512}, sp_3 = {"png", 128, 512}, sp_4 = {"png", 128, 512}, stars0 = {"png", 1024, 1024}, stars1 = {"png", 1024, 1024}, sunbase1 = {"jpg", 1024, 448}, sunbase3 = {"jpg", 1024, 448}, sunhot1 = {"png", 640, 280}, sunhot3 = {"png", 640, 280}, sunrim = {"png", 320, 320}, t_band = {"png", 64, 16}, t_bead0 = {"png", 128, 128}, t_bead1 = {"png", 128, 128}, t_bead2 = {"png", 128, 128}, t_bill = {"png", 256, 114}, t_bokeh = {"png", 128, 128}, t_burst = {"png", 384, 384}, t_cloth = {"png", 128, 128}, t_crack = {"png", 512, 512}, t_crackhot = {"png", 512, 512}, t_drop = {"png", 128, 128}, t_enso = {"png", 384, 384}, t_flake = {"png", 256, 256}, t_flame = {"png", 320, 320}, t_flare = {"png", 256, 256}, t_foam = {"png", 384, 384}, t_gasflow = {"png", 64, 256}, t_glint = {"png", 64, 64}, t_glow = {"png", 128, 128}, t_grain = {"png", 128, 128}, t_grass = {"png", 256, 256}, t_leaf = {"png", 256, 256}, t_magic1 = {"png", 512, 512}, t_magic2 = {"png", 384, 384}, t_maple = {"png", 256, 256}, t_meadow = {"png", 256, 256}, t_mist = {"png", 256, 144}, t_mizzle = {"png", 512, 512}, t_orb = {"png", 128, 128}, t_paper = {"png", 32, 32}, t_petal = {"png", 128, 128}, t_pool0 = {"png", 256, 256}, t_pool1 = {"png", 256, 256}, t_pool2 = {"png", 256, 256}, t_rain = {"png", 256, 256}, t_ray = {"png", 256, 256}, t_rim0 = {"png", 256, 256}, t_rim1 = {"png", 256, 256}, t_rim2 = {"png", 256, 256}, t_ripple = {"png", 256, 256}, t_scale = {"png", 128, 128}, t_scan = {"png", 8, 8}, t_sheet = {"png", 64, 64}, t_smoke = {"png", 384, 384}, t_snow = {"png", 256, 256}, t_spark = {"png", 64, 64}, t_splash = {"png", 256, 256}, t_streak = {"png", 64, 64}, t_vignette = {"png", 256, 144}, t_void = {"png", 384, 384}, tg_birdl = {"png", 128, 256}, tg_birdr = {"png", 128, 256}, tg_dial = {"png", 256, 256}, tg_fadev = {"png", 64, 256}, tg_lock = {"png", 256, 256}, tg_portal = {"png", 384, 384}, tg_rhomb = {"png", 256, 256}, tg_ring = {"png", 256, 256}, tg_rune = {"png", 512, 512}, tg_soul = {"png", 128, 256}, tg_wire2 = {"png", 32, 16}, ts_clock = {"png", 768, 768}, tunnel1 = {"png", 352, 352}, wisp0 = {"png", 256, 256}, wisp1 = {"png", 256, 256}}
+AV.pack = {au_h0 = {"png", 256, 128}, au_h1 = {"png", 256, 128}, au_h2 = {"png", 256, 128}, au_h3 = {"png", 256, 128}, au_h4 = {"png", 256, 128}, au_h5 = {"png", 256, 128}, au_h6 = {"png", 256, 128}, au_h7 = {"png", 256, 128}, au_l0 = {"png", 640, 320}, au_l1 = {"png", 640, 320}, au_l2 = {"png", 640, 320}, au_l3 = {"png", 640, 320}, au_l4 = {"png", 640, 320}, au_l5 = {"png", 640, 320}, au_l6 = {"png", 640, 320}, au_l7 = {"png", 640, 320}, bank1 = {"png", 384, 150}, bank2 = {"png", 384, 150}, bhd_blue = {"png", 384, 384}, bhd_fire = {"png", 384, 384}, bhd_vio = {"png", 384, 384}, bhl_blue = {"png", 384, 384}, bhl_fire = {"png", 384, 384}, bhl_vio = {"png", 384, 384}, bl_head = {"png", 64, 128}, bl_run = {"png", 1024, 1024}, bl_splat1 = {"png", 768, 768}, bl_splat2 = {"png", 768, 768}, blob = {"png", 128, 128}, corona1 = {"png", 384, 384}, cs_arm = {"png", 640, 640}, cs_dust = {"png", 512, 512}, cs_eject = {"png", 1024, 1024}, cs_fall = {"png", 1024, 1024}, cs_gar = {"png", 1024, 512}, cs_halo = {"png", 640, 640}, cs_inner = {"png", 512, 512}, cs_lens = {"png", 640, 640}, cs_micro = {"png", 1024, 1024}, cs_orbit = {"png", 1024, 1024}, cs_outer = {"png", 640, 640}, cs_stars = {"png", 1024, 1024}, cur_edge = {"png", 512, 512}, cur_fill = {"png", 512, 512}, ev_ava = {"png", 256, 256}, ev_lid = {"png", 1024, 576}, ev_line = {"png", 768, 96}, ev_mark = {"png", 128, 128}, ev_ring = {"png", 640, 640}, fl_caust = {"png", 256, 256}, fl_wing_l = {"png", 192, 256}, fl_wing_r = {"png", 192, 256}, flame1 = {"png", 384, 384}, flow1 = {"png", 96, 384}, flow2 = {"png", 96, 384}, foot_bare = {"png", 128, 256}, foot_bareg = {"png", 128, 256}, foot_boot = {"png", 128, 256}, foot_bootg = {"png", 128, 256}, frost = {"png", 192, 192}, gull_l = {"png", 128, 192}, gull_r = {"png", 128, 192}, hd10_1 = {"jpg", 384, 384}, hd10_2 = {"jpg", 384, 384}, hd10_3 = {"jpg", 384, 384}, hd10_4 = {"jpg", 384, 384}, hd10_5 = {"jpg", 384, 384}, hd10_6 = {"jpg", 64, 64}, hd11_1 = {"jpg", 384, 384}, hd11_2 = {"jpg", 384, 384}, hd11_3 = {"jpg", 384, 384}, hd11_4 = {"jpg", 384, 384}, hd11_5 = {"jpg", 384, 384}, hd11_6 = {"jpg", 64, 64}, hd12_1 = {"jpg", 384, 384}, hd12_2 = {"jpg", 384, 384}, hd12_3 = {"jpg", 384, 384}, hd12_4 = {"jpg", 384, 384}, hd12_5 = {"jpg", 384, 384}, hd12_6 = {"jpg", 64, 64}, hd13_1 = {"jpg", 384, 384}, hd13_2 = {"jpg", 384, 384}, hd13_3 = {"jpg", 384, 384}, hd13_4 = {"jpg", 384, 384}, hd13_5 = {"jpg", 384, 384}, hd13_6 = {"jpg", 64, 64}, hd14_1 = {"jpg", 384, 384}, hd14_2 = {"jpg", 384, 384}, hd14_3 = {"jpg", 384, 384}, hd14_4 = {"jpg", 384, 384}, hd14_5 = {"jpg", 384, 384}, hd14_6 = {"jpg", 64, 64}, hd15_1 = {"jpg", 384, 384}, hd15_2 = {"jpg", 384, 384}, hd15_3 = {"jpg", 384, 384}, hd15_4 = {"jpg", 384, 384}, hd15_5 = {"jpg", 384, 384}, hd15_6 = {"jpg", 64, 64}, hd16_1 = {"jpg", 384, 384}, hd16_2 = {"jpg", 384, 384}, hd16_3 = {"jpg", 384, 384}, hd16_4 = {"jpg", 384, 384}, hd16_5 = {"jpg", 384, 384}, hd16_6 = {"jpg", 64, 64}, hd17_1 = {"jpg", 384, 384}, hd17_2 = {"jpg", 384, 384}, hd17_3 = {"jpg", 384, 384}, hd17_4 = {"jpg", 384, 384}, hd17_5 = {"jpg", 384, 384}, hd17_6 = {"jpg", 64, 64}, hd18_1 = {"jpg", 384, 384}, hd18_2 = {"jpg", 384, 384}, hd18_3 = {"jpg", 384, 384}, hd18_4 = {"jpg", 384, 384}, hd18_5 = {"jpg", 384, 384}, hd18_6 = {"jpg", 64, 64}, hd1_1 = {"jpg", 384, 384}, hd1_2 = {"jpg", 384, 384}, hd1_3 = {"jpg", 384, 384}, hd1_4 = {"jpg", 384, 384}, hd1_5 = {"jpg", 384, 384}, hd1_6 = {"jpg", 64, 64}, hd2_1 = {"jpg", 384, 384}, hd2_2 = {"jpg", 384, 384}, hd2_3 = {"jpg", 384, 384}, hd2_4 = {"jpg", 384, 384}, hd2_5 = {"jpg", 384, 384}, hd2_6 = {"jpg", 64, 64}, hd3_1 = {"jpg", 384, 384}, hd3_2 = {"jpg", 384, 384}, hd3_3 = {"jpg", 384, 384}, hd3_4 = {"jpg", 384, 384}, hd3_5 = {"jpg", 384, 384}, hd3_6 = {"jpg", 64, 64}, hd4_1 = {"jpg", 384, 384}, hd4_2 = {"jpg", 384, 384}, hd4_3 = {"jpg", 384, 384}, hd4_4 = {"jpg", 384, 384}, hd4_5 = {"jpg", 384, 384}, hd4_6 = {"jpg", 64, 64}, hd5_1 = {"jpg", 384, 384}, hd5_2 = {"jpg", 384, 384}, hd5_3 = {"jpg", 384, 384}, hd5_4 = {"jpg", 384, 384}, hd5_5 = {"jpg", 384, 384}, hd5_6 = {"jpg", 64, 64}, hd6_1 = {"jpg", 384, 384}, hd6_2 = {"jpg", 384, 384}, hd6_3 = {"jpg", 384, 384}, hd6_4 = {"jpg", 384, 384}, hd6_5 = {"jpg", 384, 384}, hd6_6 = {"jpg", 64, 64}, hd7_1 = {"jpg", 384, 384}, hd7_2 = {"jpg", 384, 384}, hd7_3 = {"jpg", 384, 384}, hd7_4 = {"jpg", 384, 384}, hd7_5 = {"jpg", 384, 384}, hd7_6 = {"jpg", 64, 64}, hd8_1 = {"jpg", 384, 384}, hd8_2 = {"jpg", 384, 384}, hd8_3 = {"jpg", 384, 384}, hd8_4 = {"jpg", 384, 384}, hd8_5 = {"jpg", 384, 384}, hd8_6 = {"jpg", 64, 64}, hd9_1 = {"jpg", 384, 384}, hd9_2 = {"jpg", 384, 384}, hd9_3 = {"jpg", 384, 384}, hd9_4 = {"jpg", 384, 384}, hd9_5 = {"jpg", 384, 384}, hd9_6 = {"jpg", 64, 64}, hit_crack = {"png", 512, 512}, hit_hot = {"png", 512, 512}, hit_lines = {"png", 256, 256}, hit_pow = {"png", 320, 320}, hit_slash = {"png", 256, 256}, hit_spike = {"png", 256, 256}, hit_star = {"png", 128, 128}, i22_code = {"ogg", 1, 1}, i22_cut = {"ogg", 1, 1}, i22_drone = {"ogg", 1, 1}, i22_glitch = {"ogg", 1, 1}, i22_jaw = {"ogg", 1, 1}, i22_lunge = {"ogg", 1, 1}, i22_rise = {"ogg", 1, 1}, i22_scream = {"ogg", 1, 1}, i22_stab = {"ogg", 1, 1}, icons = {"png", 512, 512}, k_flake = {"png", 256, 256}, k_hole_blue = {"png", 1024, 1024}, k_hole_fire = {"png", 1024, 1024}, k_hole_vio = {"png", 1024, 1024}, lamp11 = {"png", 448, 196}, lamp2 = {"png", 512, 224}, lamp6 = {"png", 448, 196}, lens1 = {"png", 352, 352}, m3_01 = {"jpg", 1024, 1024}, m3_02 = {"jpg", 1024, 1024}, m3_03 = {"jpg", 1024, 1024}, m3_04 = {"jpg", 1024, 1024}, m3_05 = {"jpg", 1024, 1024}, m3_06 = {"jpg", 1024, 1024}, m3_07 = {"jpg", 1024, 1024}, m3_08 = {"jpg", 1024, 1024}, m3_09 = {"jpg", 1024, 1024}, m3_10 = {"jpg", 1024, 1024}, m3_11 = {"jpg", 1024, 1024}, m3_12 = {"jpg", 1024, 1024}, m3_13 = {"jpg", 1024, 1024}, m3_14 = {"jpg", 1024, 1024}, m3_15 = {"jpg", 1024, 1024}, m3_16 = {"jpg", 1024, 1024}, m3_17 = {"jpg", 1024, 1024}, m3_18 = {"jpg", 1024, 1024}, m3_19 = {"jpg", 1024, 1024}, m3_20 = {"jpg", 1024, 1024}, m3_21 = {"jpg", 1024, 1024}, m3_22 = {"jpg", 1024, 1024}, m3_23 = {"jpg", 1024, 1024}, m3_24 = {"jpg", 1024, 1024}, m3_25 = {"jpg", 1024, 1024}, m3_26 = {"jpg", 1024, 1024}, m3_27 = {"jpg", 1024, 1024}, m3_28 = {"jpg", 1024, 1024}, m3_29 = {"jpg", 1024, 1024}, m3_30 = {"jpg", 1024, 1024}, m3_31 = {"jpg", 1024, 1024}, m3p_1 = {"jpg", 1024, 1024}, m3p_2 = {"jpg", 1024, 1024}, m3p_3 = {"jpg", 1024, 1024}, m3p_4 = {"jpg", 1024, 1024}, m3p_5 = {"jpg", 1024, 1024}, m3p_6 = {"jpg", 1024, 1024}, m3p_7 = {"jpg", 1024, 1024}, m3p_8 = {"jpg", 1024, 1024}, map1 = {"jpg", 1024, 448}, map10 = {"jpg", 1024, 448}, map11 = {"jpg", 1024, 448}, map2 = {"jpg", 1024, 448}, map3 = {"jpg", 1024, 448}, map4 = {"jpg", 1024, 448}, map4moon = {"jpg", 1024, 448}, map5 = {"jpg", 1024, 448}, map6 = {"jpg", 1024, 448}, map7 = {"jpg", 1024, 448}, map8 = {"jpg", 1024, 448}, map9 = {"jpg", 1024, 448}, mw0 = {"png", 704, 504}, mw1 = {"png", 704, 504}, mw2 = {"png", 704, 504}, mw3 = {"png", 704, 504}, n22_thunder = {"ogg", 1, 1}, n22_whale = {"ogg", 1, 1}, n26_bells = {"ogg", 1, 1}, n26_snow = {"ogg", 1, 1}, n26_spark = {"ogg", 1, 1}, novacloud_ff505f = {"png", 288, 288}, nv_0 = {"png", 320, 320}, nv_1 = {"png", 400, 400}, nv_2 = {"png", 512, 512}, nv_3 = {"png", 560, 560}, ny_fir = {"png", 256, 320}, ny_flake1 = {"png", 128, 128}, ny_flake2 = {"png", 128, 128}, ny_glass = {"png", 512, 512}, ny_ice = {"png", 256, 256}, rift = {"png", 384, 384}, rime = {"png", 384, 384}, ringb_e8b07am40 = {"png", 1024, 240}, sc_drip = {"png", 64, 256}, sc_hole = {"png", 160, 160}, sc_iris = {"png", 384, 384}, sc_noise = {"png", 256, 256}, sc_pool = {"png", 1024, 192}, sc_shade = {"png", 640, 400}, sc_skin = {"png", 640, 400}, sc_slit = {"png", 256, 256}, sc_wet = {"png", 832, 520}, sc_white = {"png", 832, 520}, shade = {"png", 256, 256}, shards = {"png", 1024, 1024}, shell1 = {"png", 352, 352}, sky1 = {"png", 512, 224}, sky10 = {"png", 512, 224}, sky11 = {"png", 512, 224}, sky2 = {"png", 512, 224}, sky3 = {"png", 512, 224}, sky6 = {"png", 512, 224}, sky8 = {"png", 512, 224}, sky9 = {"png", 512, 224}, snowcap = {"png", 1024, 128}, sp_1 = {"png", 128, 512}, sp_2 = {"png", 128, 512}, sp_3 = {"png", 128, 512}, sp_4 = {"png", 128, 512}, stars0 = {"png", 1024, 1024}, stars1 = {"png", 1024, 1024}, sunbase1 = {"jpg", 1024, 448}, sunbase3 = {"jpg", 1024, 448}, sunhot1 = {"png", 640, 280}, sunhot3 = {"png", 640, 280}, sunrim = {"png", 320, 320}, t_band = {"png", 64, 16}, t_bead0 = {"png", 128, 128}, t_bead1 = {"png", 128, 128}, t_bead2 = {"png", 128, 128}, t_bill = {"png", 256, 114}, t_bokeh = {"png", 128, 128}, t_burst = {"png", 384, 384}, t_cloth = {"png", 128, 128}, t_crack = {"png", 512, 512}, t_crackhot = {"png", 512, 512}, t_drop = {"png", 128, 128}, t_enso = {"png", 384, 384}, t_flake = {"png", 256, 256}, t_flame = {"png", 768, 768}, t_flare = {"png", 256, 256}, t_foam = {"png", 384, 384}, t_gasflow = {"png", 64, 256}, t_glint = {"png", 64, 64}, t_glow = {"png", 128, 128}, t_grain = {"png", 128, 128}, t_grass = {"png", 256, 256}, t_leaf = {"png", 256, 256}, t_magic1 = {"png", 512, 512}, t_magic2 = {"png", 384, 384}, t_maple = {"png", 256, 256}, t_meadow = {"png", 256, 256}, t_mist = {"png", 256, 144}, t_mizzle = {"png", 512, 512}, t_orb = {"png", 128, 128}, t_paper = {"png", 32, 32}, t_petal = {"png", 128, 128}, t_pool0 = {"png", 256, 256}, t_pool1 = {"png", 256, 256}, t_pool2 = {"png", 256, 256}, t_rain = {"png", 256, 256}, t_ray = {"png", 256, 256}, t_rim0 = {"png", 256, 256}, t_rim1 = {"png", 256, 256}, t_rim2 = {"png", 256, 256}, t_ripple = {"png", 256, 256}, t_scale = {"png", 128, 128}, t_scan = {"png", 8, 8}, t_sheet = {"png", 64, 64}, t_smoke = {"png", 768, 768}, t_snow = {"png", 256, 256}, t_spark = {"png", 64, 64}, t_splash = {"png", 256, 256}, t_streak = {"png", 64, 64}, t_vignette = {"png", 256, 144}, t_void = {"png", 384, 384}, tg_birdl = {"png", 128, 256}, tg_birdr = {"png", 128, 256}, tg_dial = {"png", 256, 256}, tg_fadev = {"png", 64, 256}, tg_lock = {"png", 256, 256}, tg_portal = {"png", 384, 384}, tg_rhomb = {"png", 256, 256}, tg_ring = {"png", 256, 256}, tg_rune = {"png", 512, 512}, tg_soul = {"png", 128, 256}, tg_wire2 = {"png", 32, 16}, ts_clock = {"png", 768, 768}, tunnel1 = {"png", 352, 352}, wisp0 = {"png", 256, 256}, wisp1 = {"png", 256, 256}}
 pcall(AV.menuArt)
 
 -- все функции на месте: включаем последний конфиг

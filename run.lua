@@ -1,9 +1,12 @@
 -- EYEVENT: загрузчик. Запуск одной строкой, вместо NAME твой ник на GitHub:
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/NAME/Eyevent/main/run.lua"))("NAME")
--- Картинки (14 МБ) качаются один раз. Новая версия - это только код, около 2 МБ
+-- Картинки и заставка (21 МБ) качаются один раз. Новая версия - это обычно только код, около 2 МБ
 local who = ...
-local VERSION, CODE = "19.3", 2464946
-local PICTURES, HEAVY = "a284fddb", 14719877
+local VERSION, CODE = "19.4", 2470759
+local BIG = {
+	{file = "pictures", hash = "50a188a9", size = 15787479, get = "EyeventPictures", ru = "картинки, 15 МБ", en = "pictures, 15 MB"},
+	{file = "movie", hash = "6caad9ae", size = 6336102, get = "EyeventMovie", ru = "заставка, 6 МБ", en = "intro, 6 MB"},
+}
 
 who = type(who) == "string" and who:match("^[%w%-]+$") or nil
 local old = false -- английский текст, если Roblox не на русском
@@ -53,7 +56,7 @@ end
 
 local SITE = "https://raw.githubusercontent.com/" .. who .. "/Eyevent/main/"
 local DIR = "Eyevent"
-local MAIN, PICS = DIR .. "/main_" .. VERSION .. ".lua", DIR .. "/pictures_" .. PICTURES .. ".lua"
+local MAIN = DIR .. "/main_" .. VERSION .. ".lua"
 local files = type(readfile) == "function" and type(writefile) == "function" and type(isfile) == "function"
 local assets = files and (type(getcustomasset) == "function" or type(getsynasset) == "function")
 -- файл пришёл целиком: размер похож и на месте последняя строка
@@ -122,35 +125,39 @@ if not good(src, CODE, "AV.loadConfigs") then
 	end
 end
 
--- 2. картинки: один раз. Без них скрипт тоже работает, просто проще выглядит
+-- 2. картинки и кадры заставки: один раз. Без них скрипт тоже работает, просто проще выглядит
 local END = "EYEVENT PICTURES END"
-if assets then
-	local have = false
-	pcall(function()
-		have = isfile(PICS)
-	end)
-	if not have then
-		show(say("Eyevent: первая загрузка картинок, 14 МБ. Это один раз, подожди...", "Eyevent: downloading pictures, 14 MB. Only once, please wait..."))
-		task.wait(0.1)
-		local body = get("pictures.lua?v=" .. PICTURES, HEAVY, END)
-		if body then
-			clean(DIR, "pictures_%w+%.lua$")
-			clean(DIR .. "/cache", "p18_[%w_]+%.%w+$") -- картинки обновились, прежние распакованные не нужны
-			save(PICS, body)
-		else
-			show(say("Картинки докачаю в следующий раз", "Pictures will be downloaded next time"))
-			task.wait(1.5)
+local g = type(getgenv) == "function" and getgenv() or _G
+for i, q in ipairs(BIG) do
+	local path = DIR .. "/" .. q.file .. "_" .. q.hash .. ".lua"
+	if assets then
+		local have = false
+		pcall(function()
+			have = isfile(path)
+		end)
+		if not have then
+			show(say("Eyevent: первая загрузка, " .. q.ru .. " (" .. i .. " из " .. #BIG .. "). Это один раз, подожди...", "Eyevent: first download, " .. q.en .. " (" .. i .. " of " .. #BIG .. "). Only once, please wait..."))
+			task.wait(0.1)
+			local body = get(q.file .. ".lua?v=" .. q.hash, q.size, END)
+			if body then
+				clean(DIR, q.file .. "_%w+%.lua$")
+				-- картинки обновились, прежние распакованные не нужны
+				clean(DIR .. "/cache", q.file == "movie" and "p18_m3%w*_%d+%.%w+$" or "p18_[%w_]+%.%w+$")
+				save(path, body)
+			else
+				show(say("Не докачалось: " .. q.ru .. ". Попробую в следующий раз", "Not downloaded: " .. q.en .. ". Next time"))
+				task.wait(1.5)
+			end
 		end
 	end
-end
-local g = type(getgenv) == "function" and getgenv() or _G
-g.EyeventPictures = function()
-	local body = read(PICS)
-	if not good(body, HEAVY, END) then
-		return nil
+	g[q.get] = function()
+		local body = read(path)
+		if not good(body, q.size, END) then
+			return nil
+		end
+		local fn = loadstring(body, "=" .. q.get)
+		return fn and fn() or nil
 	end
-	local fn = loadstring(body, "=EyeventPictures")
-	return fn and fn() or nil
 end
 g.EYEVENT_LINE = ('loadstring(game:HttpGet("%srun.lua"))("%s")'):format(SITE, who)
 
