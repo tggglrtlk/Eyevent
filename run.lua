@@ -2,11 +2,11 @@
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/NAME/Eyevent/main/run.lua"))("NAME")
 -- Картинки и заставка (21 МБ) качаются один раз. Новая версия - это обычно только код, около 2 МБ
 local who = ...
-local VERSION, CODE = "19.6", 2563617
+local VERSION, CODE = "19.7", 2604638
 local BIG = {
 	{file = "pictures", hash = "50a188a9", size = 15787479, get = "EyeventPictures", ru = "картинки, 15 МБ", en = "pictures, 15 MB"},
 	{file = "movie", hash = "6caad9ae", size = 6336102, get = "EyeventMovie", ru = "заставка, 6 МБ", en = "intro, 6 MB"},
-	{file = "extra", hash = "39bdb7e0", size = 6857422, get = "EyeventExtra", ru = "объёмные эффекты, 5 МБ", en = "effects, 5 MB"},
+	{file = "extra", hash = "e6837d22", size = 7662591, get = "EyeventExtra", ru = "объёмные эффекты, 5 МБ", en = "effects, 5 MB"},
 }
 
 who = type(who) == "string" and who:match("^[%w%-]+$") or nil
