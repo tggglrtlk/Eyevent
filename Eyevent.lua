@@ -283,6 +283,11 @@ do
 		local h, s, v = c:ToHSV()
 		return Color3.fromHSV(h, s * (1 - 0.14 * k), v * (1 - (0.06 + 0.1 * (1 - s)) * k))
 	end
+	-- мягкий свет лампы: тусклее и спокойнее
+	function AV.dim(c)
+		local k = AV.mild
+		return AV.calmColor(c, k):Lerp(Color3.new(0, 0, 0), 0.56 * k)
+	end
 	local function top(o)
 		local p, last = o.Parent, nil
 		while p and p ~= workspace do
@@ -291,7 +296,7 @@ do
 		return p and last or nil
 	end
 	local function bright(b, k)
-		return b <= 1 and b or b + (1 + (b - 1) * 0.16 - b) * k
+		return b <= 1 and b or b + (1 + (b - 1) * 0.1 - b) * k
 	end
 	function AV.mellow(o, class)
 		local k, kind = AV.mild, GLOWS[class]
@@ -301,10 +306,10 @@ do
 		end
 		if kind == 1 then
 			AV.raw[o] = {o.Brightness, o.LightEmission}
-			o.Brightness, o.LightEmission = bright(o.Brightness, k), o.LightEmission * (1 - 0.62 * k)
+			o.Brightness, o.LightEmission = bright(o.Brightness, k), o.LightEmission * (1 - 0.68 * k)
 			local list = {}
 			for i, q in ipairs(o.Transparency.Keypoints) do
-				list[i] = NumberSequenceKeypoint.new(q.Time, 1 - (1 - q.Value) * (1 - 0.16 * k), q.Envelope)
+				list[i] = NumberSequenceKeypoint.new(q.Time, 1 - (1 - q.Value) * (1 - 0.2 * k), q.Envelope)
 			end
 			o.Transparency = NumberSequence.new(list)
 			local cols = {}
@@ -315,7 +320,8 @@ do
 		elseif kind == 2 then
 			o.Brightness = bright(o.Brightness, k)
 		else
-			o.Brightness *= 1 - 0.45 * k
+			-- яркость лампам часто меняют каждый кадр, поэтому приглушаем сам цвет, а круг света делаем шире и мягче
+			o.Color, o.Range = AV.dim(o.Color), math.min(60, o.Range * (1 + 0.18 * k))
 		end
 	end
 end
@@ -5970,7 +5976,7 @@ end
 -- МЕНЮ (заново в v18). Вкладки и карточки собираются сами из списка modules.
 -- Всё лежит в своей функции, чтобы не тратить лимит local основного куска
 function AV.buildMenu()
-	local TABS = {"Space", "Player", "Movement", "Effects", "World", "Screen", "Fun", "Games", "Boost", "Menu"}
+	local TABS = {"Auto", "Space", "Player", "Movement", "Effects", "World", "Screen", "Fun", "Games", "Boost", "Menu"}
 	local AY, LO, BORDER = Enum.AutomaticSize.Y, Enum.SortOrder.LayoutOrder, Enum.ApplyStrokeMode.Border
 	local gui = topScreen("AreVisualsMenu", 50)
 	-- ОПИСАНИЯ. Имя функции = {по-русски, по-английски}. Язык выбирается в Theme > Language
@@ -6097,6 +6103,13 @@ function AV.buildMenu()
 		["Santa Sleigh"] = {"Санта летит в санях над картой: олени скачут, звенят бубенцы, тянется золотая пыль", "Santa flies over the map with reindeer and bells"},
 		["Snowballs"] = {"Кидай снежки: летят по дуге, шлёпаются и оставляют снег. На телефоне есть кнопка", "Throw snowballs that splat and leave snow"},
 		["New Year Timer"] = {"Показывает, сколько осталось до Нового года. В полночь поздравит и запустит салют", "Countdown to New Year with a party at midnight"},
+		["Basic Setup"] = {"Самое нужное: плавная камера, мягкая картинка, тени, нимб, а зимой ещё и снег", "The basics: smooth camera, soft picture, shadows, a halo and snow in winter"},
+		["Beautiful Setup"] = {"Красивое небо, свет, тени и ветер. Для скринов и видео", "Beautiful sky, light, shadows and wind. Great for screenshots"},
+		["DBD Setup"] = {"Ночь, туман, тяжёлая камера. Настроение как в хорроре", "Night, fog and a heavy camera. A horror mood"},
+		["Winter Setup"] = {"Снег, пар изо рта, зимнее небо и тёплые лампы", "Snow, cold breath, winter sky and warm lamps"},
+		["Movie Setup"] = {"Камера как у оператора, живое тело, лучи света и мягкий фокус", "A film camera, a living body, light rays and soft focus"},
+		["Night Setup"] = {"Звёзды, живые лампы и мягкий свет, но всё хорошо видно", "Stars, living lamps and soft light, yet everything is visible"},
+		["Max FPS Setup"] = {"Только ускорение, никакой красоты. Для слабого компа или телефона", "Only speed, no looks. For a weak PC or phone"},
 		["Skill Check"] = {"Тренажёр скилл-чеков: жми, когда стрелка в зоне. Можно выбрать: каждый раз новый круг или стрелка без остановки", "Skill check trainer. A new circle each time or a hand that never stops"},
 		["Bombs"] = {"Открывай клетки и не наступи на бомбу. Поле и число бомб выбираешь сам", "Open cells and avoid the bombs"},
 		["Reaction"] = {"Жди зелёного и жми. Покажет твою реакцию в миллисекундах", "Test your reaction time"},
@@ -6169,7 +6182,7 @@ function AV.buildMenu()
 	local ICON = {
 		["Space Light"] = "sun", ["Black Hole"] = "hole", ["TON 618"] = "hole", Quasar = "hole", Pulsar = "Effects", Galaxy = "infinity", Nebula = "cloud", Sun = "sun", ["Solar Eclipse"] = "moon", Supernova = "fire", Wormhole = "target",
 		Comet = "fire", ["Star Merger"] = "infinity", ["Dyson Sphere"] = "cube", Moon = "moon", ["Star Cluster"] = "Effects", ["Vampire Star"] = "sun", ["Milky Way"] = "Effects", ["Meteor Shower"] = "fire", Aurora = "wing", ["Star Dust"] = "Effects", ["Cosmic Show"] = "play",
-		["Self Chams"] = "ghost", Skinchanger = "mask", Hitbox = "cube", ["Custom Model"] = "mask", ["Player Glow"] = "sun", ["Element Hands"] = "fire", ["Text Ring"] = "text", ["Cold Breath"] = "snow", ["Power Up"] = "Boost",
+		["Basic Setup"] = "starfill", ["Beautiful Setup"] = "palette", ["DBD Setup"] = "moon", ["Winter Setup"] = "snow", ["Movie Setup"] = "camera", ["Night Setup"] = "moon", ["Max FPS Setup"] = "Boost", ["Self Chams"] = "ghost", Skinchanger = "mask", Hitbox = "cube", ["Custom Model"] = "mask", ["Player Glow"] = "sun", ["Element Hands"] = "fire", ["Text Ring"] = "text", ["Cold Breath"] = "snow", ["Power Up"] = "Boost",
 		["DBD Movement"] = "camera", ["Motion Blur"] = "camera", ["Run Circle"] = "target", ["Body Trail"] = "Boost", ["Camera Motion"] = "camera", ["Living Path"] = "leaf", ["Sky Dive"] = "cloud", ["Idle Cinema"] = "camera", ["Living Body"] = "Player",
 		["China Hat"] = "crown", Halo = "halo", Wings = "wing", Tentacles = "tent", Weapons = "sword", Aura = "fire", Footsteps = "foot", Afterimage = "ghost", Cape = "flag", ["Spirit Pet"] = "paw", Orbit = "infinity", ["Glow Orbs"] = "Effects",
 		Cursor = "target", Birds = "wing", ["Sky Giant"] = "moon", ["Air Fish"] = "drop", ["Replay"] = "camera", ["My Day"] = "clock", ["Bright Night"] = "moon", ["Living Lamps"] = "sun", ["Emote Wheel"] = "dance", ["Quick Chat"] = "text", ["Compass"] = "target", ["Nicknames"] = "Player", ["Campfire"] = "fire", ["Asteroid Belt"] = "moon", ["Element Body"] = "fire", ["Object Outline"] = "cube", ["Server Tools"] = "World", ["Video Mode"] = "camera", ["Stopwatch"] = "clock", ["Notes"] = "text", ["Garland"] = "sun", ["In Hand"] = "fire", ["Santa Sleigh"] = "cloud", ["Snowballs"] = "snow", ["New Year Timer"] = "clock", ["Skill Check"] = "target", ["Bombs"] = "skull", ["Reaction"] = "Boost", ["Aim Trainer"] = "target", ["Memory"] = "palette", ["Click Speed"] = "Boost", ["Snake"] = "infinity", Butterflies = "wing", ["Streamer Mode"] = "Player", ["Sky Lanterns"] = "World", ["Sky Strike"] = "constel", ["Time Stop"] = "clock", ["Air Paint"] = "palette", ["Shadow Clones"] = "ghost", ["Floating Rocks"] = "cube", 
@@ -6184,7 +6197,7 @@ function AV.buildMenu()
 	}
 	-- перевод названий: слева английское, справа русское
 	local LANG = {m = {}, s = {}}
-	for k, str in pairs({m = [==[AFK Saver=Экономия в AFK|Afterimage=Шлейф-копии|Air Dust=Пыль в воздухе|Air Lines=Линии в воздухе|Aspect Ratio=Растяг экрана|Aura=Аура|Aurora=Северное сияние|Auto Focus=Автофокус|Auto Optimizer=Автооптимизация|Background FPS=FPS в свёрнутом окне|Ballerina=Балерина|Banana Peel=Банановая кожура|Birds=Птицы|Black Hole=Чёрная дыра|Body Trail=След от тела|Bonk Stick=Бонк-дубинка|Camera Look=Стиль камеры|Camera Motion=Живая камера|Cape=Плащ|Car=Машина|Cartoon Run=Мультяшный бег|China Hat=Китайская шляпа|Click Effects=Эффекты клика|Cold Breath=Пар изо рта|Color Filter=Цветофильтр|Comet=Комета|Configs=Конфиги|Constellations=Созвездия|Copycat=Повторюшка|Cosmic Show=Космическое шоу|Creepy Stare=Жуткий взгляд|Crosshair=Прицел|Cursor=Курсор|Cursor Trail=След курсора|Custom FPS=Свой FPS|Custom Model=Свой персонаж|DBD Movement=Бег как в DBD|Detail Cull=Убрать мелочи вдали|Distance Cull=Скрыть дальнее|Dyson Sphere=Сфера Дайсона|Effect Cull=Скрыть дальние эффекты|Element Hands=Стихия в руках|Emote Run=Бег с эмоцией|FOV=Угол обзора|FPS Boost=Буст FPS|FPS Doctor=FPS-доктор|Faint=Обморок|Fast Lighting=Лёгкий свет|Fireworks=Салют|Footsteps=Следы ног|Frame Sync=Ровные кадры|Funny Walk=Смешная походка|Galaxy=Галактика|Glow Orbs=Светящиеся шарики|God Rays=Лучи солнца|Graphics=Графика|Grass Field=Поле травы|Ground Fog=Туман у земли|HD Sky=HD-небо|Halo=Нимб|Health Pulse=Пульс здоровья|Hide Players=Скрыть игроков|Hit Effects=Эффекты удара|Hitbox=Хитбокс|Idle Cinema=Кино при простое|Jump Circles=Круги от прыжка|Keystrokes=Кнопки на экране|Kill Effects=Эффекты убийства|Landing Impact=Удар при падении|Lens Drops=Капли на экране|Lens Flare=Блики объектива|Light Meshes=Лёгкие модели|Light UI=Лёгкий интерфейс|Living Body=Живое тело|Living Path=Живая тропа|Living Wind=Живой ветер|Menu Key=Клавиша меню|Menu Style=Вид меню|Meteor Shower=Метеоритный дождь|Milky Way=Млечный Путь|Moon=Луна|Moonwalk=Лунная походка|Motion Blur=Размытие движения|Nebula=Туманность|No Blur=Без размытия|No Clouds=Без облаков|No Grass=Без травы|No Highlights=Без подсветки|No Lights=Без ламп|No PBR=Без PBR|No Particles=Без частиц|No Post Effects=Без фильтров игры|No Reflections=Без отражений|No Shadows=Без теней|No Textures=Без текстур|Orbit=Орбита|Physics Saver=Экономия физики|Planet=Планета|Player Glow=Свечение игрока|Player LOD=Игроки вдали проще|Potato Graphics=Графика-картошка|Power Up=Прокачка силы|Puddles=Лужи|Pulsar=Пульсар|Quasar=Квазар|Rainbow=Радуга|Real Clouds=Живые облака|Real Materials=Реальные материалы|Real Water=Реальная вода|Render Quality=Качество картинки|Run Circle=Круг при беге|Scenes=Готовые сцены|Self Chams=Подсветка себя|Simple Avatars=Простые аватары|Simple Water=Простая вода|Skinchanger=Смена скина|Sky Dive=Полёт в падении|Sky Fall=Падает с неба|Sky Shaders=Шейдеры неба|Skybox=Своё небо|Small Shadows=Мелкие тени|Smart Effects=Умные эффекты|Smart Quality=Умное качество|Snow=Снег|Soft Shadows=Мягкие тени|Solar Eclipse=Солнечное затмение|Sound Cull=Скрыть дальние звуки|Space Light=Свет от космоса|Spirit Pet=Питомец|Star Cluster=Звёздное скопление|Star Dust=Звёздная пыль|Star Merger=Слияние звёзд|Stats=Статистика|Sun=Солнце|Supernova=Сверхновая|TON 618=TON 618|Target=Цель|Tentacles=Щупальца|Text Ring=Кольцо из текста|Theme=Тема|Time Control=Время суток|UI Cull=Скрыть лишний интерфейс|Vampire Star=Звезда-вампир|Watermark=Надпись Eyevent|Weapons=Летающее оружие|Weather Moods=Погода|Wet World=Мокрый мир|Wind Trails=Следы ветра|Wings=Крылья|Wormhole=Кротовая нора|Zoom=Зум|Time Stop=Остановка времени|Air Paint=Рисование в воздухе|Shadow Clones=Двойники|Floating Rocks=Парящие камни|Sky Giant=Гигант в небе|Air Fish=Рыбы в воздухе|Sky Strike=Удар с неба|Butterflies=Бабочки|Sky Lanterns=Небесные фонарики|Streamer Mode=Режим стримера|Garland=Гирлянда на тебе|In Hand=В руке|Santa Sleigh=Сани Санты|Snowballs=Снежки|New Year Timer=До Нового года|Skill Check=Скилл-чеки|Bombs=Бомбы|Reaction=Реакция|Aim Trainer=Прицел|Memory=Память|Click Speed=Скорость клика|Server Tools=Серверы|Video Mode=Режим съёмки|Stopwatch=Секундомер|Notes=Заметки|Replay=Повтор|My Day=Мой день|Bright Night=Яркая ночь|Living Lamps=Живые лампы|Emote Wheel=Колесо эмоций|Quick Chat=Быстрые фразы|Compass=Компас|Campfire=Костёр|Asteroid Belt=Пояс астероидов|Element Body=Тело стихии|Object Outline=Обводка предметов|Nicknames=Ники игроков|Smooth Picture=Плавная картинка]==], s = [==[3D Clothes=3D-одежда|3D Previews=3D-картинки|Accent=Главный цвет|Accessories=Аксессуары|Air=Воздух|Air Streams=Потоки воздуха|Alive=Живость|Amount=Количество|Angle=Угол|Any Green Floor=Любой зелёный пол|Area=Площадь|Attacks=Атаки|Avoid Walls=Обходить стены|Back To Right Shift=Вернуть Right Shift|Bend=Изгиб|Bend Under You=Гнётся под тобой|Best Lighting=Лучший свет|Blur=Размытие|Blur Near=Размытие вблизи|Blurred Near=Мутно вблизи|Body Light=Свет от тела|Breath=Дыхание|Breathe=Дышит|Breathing=Дыхание|Brightness=Яркость|Burst=Вспышка|By Itself=Само|Camera Shake=Тряска камеры|Camera Zoom=Приближение камеры|Car=Машина|Catalog Dance=Танец из каталога|Catch Any Emote=Ловить любую эмоцию|Center Dot=Точка в центре|Character=Персонаж|Charge Time=Время зарядки|Check This Game=Проверить эту игру|Click Pop=Отклик на клик|Click Sound=Звук клика|Click To Swing=Бить по клику|Clouds=Облака|Color=Цвет|Color 2=Цвет 2|Color Light=Цветной свет|Colors=Цвета|Companion=Спутник|Configs=Конфиги|Copy Jumps=Повторять прыжки|Copy Turns=Повторять повороты|Corners=Углы|Count=Количество|Count (0 = auto)=Количество (0 - само)|Counter=Счётчик|Cover Ground=Накрыть землю|Cracks=Трещины|Cursor=Курсор|Cycle=Цикл|Cycle Speed=Скорость смены|Damage Numbers=Цифры урона|Darkness=Темнота|Day Cycle=Смена дня|Debris=Обломки|Density=Густота|Depth of Field=Глубина резкости|Details=Детали|Direction=Направление|Distance=Расстояние|Double=Двойной|Drift=Дрейф|Drips=Капли|Drop One=Бросить одну|Dry Indoors=Сухо в домах|Dust=Пыль|Dust Glow=Свечение пыли|Echo=Эхо|Effects Glow=Свечение эффектов|Element=Стихия|Emote Props=Предметы в эмоциях|Engine Sound=Звук мотора|Eruptions=Извержения|Exhaust=Выхлоп|Eye Adaptation=Привыкание глаз|Eye Contact=Смотрит в глаза|FPS=FPS|Fade Colors=Перелив цвета|Falling Matter=Падающее вещество|Feet On Steps=Ноги на ступенях|Fill=Заливка|Filter=Фильтр|Find Emote=Найти эмоцию|Fireballs=Огненные шары|Fix Top 3=Исправить топ-3|Flame=Пламя|Flap=Взмах|Flash=Вспышка|Flat Clothes=Плоская одежда|Flow=Течение|Focus On=Фокус на|Fog Banks=Клубы тумана|Follow Me=За мной|Follow Mouse=За мышкой|Follow Sun=За солнцем|Formation=Построение|Freeze After=Замереть через|From=Откуда|Fur=Шерсть|Game Blur=Размытие игры|Game Depth of Field=Глубина резкости игры|Gap=Зазор|Gas Halo=Газовое кольцо|Glass=Стекло|Glow=Свечение|Grain=Зерно|Ground Dust=Пыль с земли|Ground Glow=Свет на земле|Grow On Speed=Растёт от скорости|Gusts=Порывы|HD Pixels=Чёткие пиксели|HUD In Menu Color=Панели в цвет меню|Hair Motion=Движение волос|Hand Trails=Следы от рук|Haze=Дымка|Head Dot=Точка на голове|Headlights=Фары|Heal Glow=Свет лечения|Health Bar=Полоса здоровья|Heat Glow=Жар|Height=Высота|Help Reach It=Помочь дотянуть|Hide After=Скрыть через|Hit Flash=Вспышка удара|Hold On Run=Держать на бегу|Hold Pose=Держать позу|Hole Color=Цвет дыры|Host Galaxy=Своя галактика|Hour=Час|Idle Sway=Покачивание|In Front=Спереди|Info=Инфо|Info Card=Карточка|Intensity=Сила|Intro=Заставка|Intro Sound=Звук заставки|Item=Предмет|Jerk Angle=Угол рывка|Jerk Speed=Скорость рывка|Jets=Струи|Joint Color=Цвет суставов|Jump Kick=Толчок прыжка|Keep FPS=Держать FPS|Keep Friends=Оставить друзей|Keep Players=Оставить игроков|Keep Sharp=Держать чёткость|Key=Клавиша|Keys Per Second=Нажатий в секунду|Kind=Тип|Lag=Отставание|Land On Floor=Падать на пол|Landing=Приземление|Language=Язык|Leaf Amount=Количество листьев|Lean=Наклон|Leaves=Листья|Left Element=Стихия левой руки|Legs=Ноги|Length=Длина|Level=Уровень|Life=Живость|Lifetime=Время жизни|Light=Свет|Light Beams=Лучи света|Light Effects=Световые эффекты|Light Spots=Пятна света|Light The Map=Освещать карту|Limit=Предел|Line Width=Толщина линий|Living Background=Живой фон|Living Light=Живой свет|Load last on start=Включать последний при запуске|Lock Size=Размер замка|Logo Entrance=Как прилетает аватарка|Look=Вид|Look Around=Осматриваться|Look Away=Смотреть в сторону|Look Smooth=Плавный взгляд|Low Meshes=Простые модели|Lumps=Комки|Mark=Метка|Material=Материал|Max=Максимум|Max Players=Максимум игроков|Memory=Память|Menu Color=Цвет меню|Menu Layout=Вид меню|Layout=Вид меню|Min Damage=Минимальный урон|Min Level=Минимальный уровень|Min Size=Минимальный размер|Min Speed=Минимальная скорость|Mirror Ball=Зеркальный шар|Mode=Режим|Model=Модель|Monitor=Монитор|Moon At Night=Луна ночью|Moons=Спутники|Motion=Движение|Motion Blur=Размытие движения|Mouse Clicks=Клики мыши|Move Spread=Разброс на ходу|Movement=Движение|Moving Moon=Луна движется|My Death=Моя смерть|NPCs=NPC|Names=Имена|Nature=Природа|Neon Color=Цвет неона|Next Key=Клавиша «дальше»|Next Player=Следующий игрок|Next Target=Следующая цель|Nick=Ник|No Accessories=Без аксессуаров|No Shadows=Без теней|Notifications=Уведомления|Nova Flashes=Вспышки новой|Object Glow=Свет предметов|On Death=При смерти|On Leave=При выходе|On Me=На мне|On Speed=От скорости|Only In Cold=Только на холоде|Only Standing=Только стоя|Opacity=Плотность|Open Emotes=Открыть эмоции|Open Menu=Открыть меню|Open Sky Only=Только под небом|Opening=Открытие|Other Players=Другие игроки|Outline=Обводка|Output=Вывод|Own Color=Свой цвет|Own Paint=Своя краска|Pace=Темп|Paint=Раскраска|Paint Sharper=Чётче краски|Palette=Палитра|Panels=Панели|Part Size=Размер деталей|Path=Путь|Pattern=Узор|Pause=Пауза|Performance=Производительность|Pet=Питомец|Phase=Фаза|Pieces=Куски|Ping=Пинг|Place=Место|Play From The Start=Сначала|Players=Игроки|Popups=Всплывашки|Pose=Поза|Position=Положение|Power=Сила|Power Hit=Мощный удар|Preset=Готовый набор|Preview Window=Окошко с персонажем|Prominences=Протуберанцы|Quality=Качество|Radius=Радиус|Rain Curtain=Стена дождя|Rain Drops=Капли дождя|Rainbow=Радуга|Random Ways=Разные пути|Range=Дальность|Ratio=Соотношение|Real Colors=Реальные цвета|Real Time=Реальное время|Reflections=Отражения|Repeat=Повторять|Rim=Кромка|Rings=Кольца|Rotate=Вращать|Run Legs=Ноги при беге|Running Light=Бегущий огонёк|Save In Menu=Экономить в меню|Scale=Размер меню|Scan Lines=Полосы экрана|Scene=Сцена|Screen Button=Кнопка на экране|Second Color=Второй цвет|See Through=Видно сквозь стены|Session=Время в игре|Shake=Тряска|Share Me=Показывать меня другим|Sharp Zone=Чёткая зона|Shift Lock=Shift Lock|Shine=Блеск|Shoot=Стрелять|Shooting Stars=Падающие звёзды|Shot=Выстрел|Shoulder=Плечо|Show=Показывать|Show Others=Видеть других|Show Closer Than=Показывать ближе чем|Show Me Now=Показать сейчас|Shuffle Every=Менять каждые|Simple Glass=Простое стекло|Size=Размер|Skid Marks=Следы шин|Skin=Оформление|Sky=Небо|Slip Power=Сила скольжения|Smoke=Дым|Smooth=Плавность|Snow=Снег|Soft Colors=Мягкие цвета|Soft Light=Мягкий свет|Soft Shadows=Мягкие тени|Sound=Звук|Sound Volume=Громкость|Sounds=Звуки|Source=Источник|Sparkle=Блёстки|Sparks=Искры|Speed=Скорость|Speed Feel=Чувство скорости|Speed Zoom=Зум от скорости|Spin=Вращение|Squash=Сплющивание|Star=Звезда|Star Size=Размер звёзд|Stars=Звёзды|Start Below=Начать ниже|Steady FPS=Ровный FPS|Step Bob=Качка шага|Step Ripples=Круги от шагов|Stone=Камень|Stop Emote=Остановить эмоцию|Stop Key=Клавиша «стоп»|Streak=Полоса|Strength=Сила|Strike=Удар|Style=Стиль|Sun Side=Сторона солнца|Suspension=Подвеска|Sway=Качание|Sway Speed=Скорость качания|Swing=Замах|Tag=Значок над головой|Target FPS=Нужный FPS|Targets=Сколько целей|Team Colors=Цвета команд|Tell The Rate=Показать частоту|Tempo=Темп|Text=Текст|Text Outlines=Обводка текста|Thickness=Толщина|Through Walls=Сквозь стены|Tiles=Плитки|Tilt=Наклон|Tilt Head=Наклон головы|Time=Время|Top Color=Цвет верха|Top Speed=Макс. скорость|Torn Star=Разорванная звезда|Trail=След|Trail Glow=Свет следа|Trail Length=Длина следа|Trails=Следы|Transparency=Прозрачность|Tricks=Трюки|Turn everything off=Выключить всё|Turns Per Second=Оборотов в секунду|Type=Тип|Underglow=Подсветка дна|Unlimited=Без предела|Unload script=Убрать скрипт|Videos=Видео|Wait=Ждать|Walk=Ходьба|Wave=Волна|Waves=Волны|Weapon=Оружие|Weather=Погода|Weight=Вес|Wetness=Влажность|What blurs my screen?=Что мылит экран?|Wheel Size=Размер колёс|Where=Где|Who=Кто|Wide View=Широкий вид|Width=Ширина|Wind=Ветер|Wind Lines=Линии ветра|Window Key=Клавиша окна|Wood=Дерево|Words=Слова|Your FPS=Твой FPS10 Seconds=10 секунд|100 Hz=100 Гц|120 Hz=120 Гц|144 Hz=144 Гц|165 Hz=165 Гц|180 Hz=180 Гц|240 Hz=240 Гц|30 Hz=30 Гц|45 Hz=45 Гц|60 Hz=60 Гц|75 Hz=75 Гц|90 Hz=90 Гц|All In Turn=Все по очереди|Always=Всегда|Always Flap=Машут всегда|Anamorphic=Кино-блик|Angel=Ангел|Angel HD=Ангел HD|Archangel=Архангел|Arms Back=Руки назад|Around=Вокруг|Arrow=Стрелка|Arrows=Стрелки|Ash=Пепел|Astronaut=Космонавт|At Night=Ночью|Atom=Атом|Aurora=Сияние|Auto=Само|Autumn=Осень|Autumn Leaves=Осенние листья|Avatar=Аватар|Axolotl=Аксолотль|Baby Dragon=Дракончик|Baguette=Багет|Balanced=Средне|Balloons=Шарики|Banana=Банан|Bare Feet=Босиком|Barred=С перемычкой|Baseball Bat=Бита|Bat=Летучая мышь|Bathtub=Ванна|Battle Axe=Боевой топор|Bee=Пчела|Behind=Сзади|Behind The Back=Из-за спины|Behind You=За тобой|Big Ape=Большая обезьяна|Black Hole=Чёрная дыра|Blades=Лезвия|Blaster=Бластер|Blizzard=Метель|Blood=Кровь|Blood Moon=Кровавая луна|Blood Raven=Кровавый ворон|Blossom=Цветение|Blue=Синий|Blue Giant=Голубой гигант|Boba=Боба-чай|Bolt=Молния|Bone Spine=Костяной хребет|Bones=Кости|Boots=Ботинки|Boss Pigeon=Голубь-босс|Both=Оба|Both Hands=Обе руки|Brackets=Скобки|Bright=Ярко|Bubble=Пузырь|Bubbles=Пузыри|Bubbly=Пузыристый|Bumper Car=Машинка из парка|Bundle ID=ID набора|Bunny=Кролик|Bunny Hop=Прыжки кролика|Butterflies=Бабочки|Butterfly=Бабочка|Cactus=Кактус|Calm=Спокойно|Candle Rite=Обряд свечей|Candy=Конфета|Captain=Капитан|Carbon=Карбон|Cards=Карточки|Cartoon=Мультик|Cash=Деньги|Cat=Кот|Catwalk=Подиум|Chains=Цепи|Chainsaw=Бензопила|Chaotic=Хаос|Chess=Шахматы|Chevron=Галочка|Chromatic=Радужный|Circle=Круг|City World=Город-планета|Classic=Классика|Claw=Коготь|Clear=Ясно|Clock=Часы|Clockwork=Механизм|Coins=Монеты|Cold Air=Холодный воздух|Cold Cinema=Холодное кино|Columns=Колонки|Comet=Комета|Comic=Комикс|Compass=Компас|Cone Boss=Босс-конус|Confetti=Конфетти|Confident=Уверенно|Constellation=Созвездие|Coral=Коралл|Cosmic=Космос|Cowboy=Ковбой|Crab=Краб|Crack=Трещина|Crackle=Треск|Crane=Журавль|Crimson=Багровый|Cross=Крест|Crown=Корона|Crystal=Кристалл|Crystal Cone=Кристальный конус|Crystal Shards=Осколки кристалла|Crystals=Кристаллы|Cucumber=Огурец|Cursed Flame=Проклятое пламя|Cyber=Кибер|Cyber Katana=Кибер-катана|DNA=ДНК|Dagger=Кинжал|Dandelion=Одуванчик|Dark Rift=Тёмный разлом|Demon=Демон|Desert World=Пустыня|Diamond=Алмаз|Diamonds=Алмазы|Digital=Цифровой|Divine=Божественный|Dome=Купол|Donuts=Пончики|Dot=Точка|Dragon=Дракон|Dragon Cannon=Пушка дракона|Dragon HD=Дракон HD|Dragonfly=Стрекоза|Dreamy=Как во сне|Drift Coupe=Дрифт-купе|Drifting=Плывёт|Drill=Дрель|Drizzle=Морось|Drone=Дрон|Droplet=Капля|Drunk=Пьяный|Duck=Утка|Dust Away=Рассыпаться|Eagle=Орёл|Earth=Земля|Economy=Экономно|Electric=Ток|Embers=Угольки|Emerald=Изумруд|Emperor=Император|Energy Ribbons=Ленты энергии|Equalizer=Эквалайзер|Eye=Глаз|Fairy=Фея|Fallen=Падший|Fan=Веер|Fast=Быстро|Feathers=Перья|Fedora=Федора|Feet=Ноги|Fire=Огонь|Firebird=Жар-птица|Fireflies=Светлячки|Firefly=Светлячок|Firework=Салют|Flat=Плоско|Float=Парит|Flower=Цветок|Flower Crown=Венок|Flowers=Цветы|Foam Hammer=Поролоновый молот|Fog=Туман|Fogged Glass=Запотевшее стекло|Folded=Сложены|ForceField=Силовое поле|Forest=Лес|Four Dots=Четыре точки|Four Parts=Четыре части|Fox Spirit=Дух лисы|Free=Свободно|Freeze=Заморозка|Frog=Лягушка|From Above=Сверху|From Below=Снизу|From The Left=Слева|Frost=Иней|Frozen=Лёд|Frozen Spear=Ледяное копьё|Frying Pan=Сковородка|Full=Полный|Full Turn=Полный оборот|Galaxy=Галактика|Game Sky=Небо игры|Gargoyle=Горгулья|Gas Giant=Газовый гигант|Gem=Самоцвет|Geometry=Геометрия|Ghost=Призрак|Ghosts=Призраки|Giant Fish=Огромная рыба|Giant Lollipop=Огромный леденец|Glitch=Глитч|Glitch Cubes=Глитч-кубы|Gold=Золото|Golden Dragon=Золотой дракон|Golden Hour=Золотой час|Golden Wyrm=Золотой змей|Golem=Голем|Golf Club=Клюшка|Gradient=Градиент|Grand Design=Большая спираль|Grasping Hands=Хватающие руки|Grass=Трава|Gravestone=Надгробие|Greatsword=Двуручный меч|Green Leaves=Зелёные листья|Guard=Охрана|Guitar=Гитара|Gulls=Чайки|Hail=Град|Halberd=Алебарда|Halo=Нимб|Hands=Руки|Hands + Feet=Руки и ноги|Heart=Сердце|Hearts=Сердца|Heat Wave=Жара|Heavy=Тяжело|Helix=Спираль|Hero=Герой|Heroic=Геройски|Hex=Соты|Hidden=Скрыто|Hold=Держать|Hologram=Голограмма|Holy Sword=Святой меч|Hover Bike=Летающий байк|I Look At=На кого смотрю|Ice=Лёд|Ice Crown=Ледяная корона|Ice Dragon=Ледяной дракон|Ice Shards=Осколки льда|Ice Spikes=Ледяные шипы|In Winter=Зимой|Inflate=Раздуть|Ink=Чернила|Insane=Безумно|Jeep=Джип|Jellyfish=Медуза|Jerky=Рывками|Jump Smash=Удар в прыжке|Katana=Катана|Keyboard=Клавиатура|King=Король|Knight=Рыцарь|Kraken=Кракен|Kunai=Кунай|Lanterns=Фонарики|Laser Cage=Лазерная клетка|Laurel=Лавры|Lava=Лава|Left=Слева|Left Alt=Левый Alt|Levitation=Левитация|Light Lines=Линии света|Light Wall=Стена света|Lightest=Самый лёгкий|Lightning=Молния|Loaf Cat=Кот-батон|Lotus=Лотос|Low Hero=Низко, геройски|Luna Moth=Лунный мотылёк|Mage=Маг|Mage + Toy=Маг + игрушка|Magic=Магия|Magic Books=Книги магии|Magic Carpet=Ковёр-самолёт|Magic Circle=Магический круг|Magic Staff=Посох|Magma=Магма|Magma Dragon=Дракон магмы|March=Марш|Mars=Марс|Matrix=Матрица|Me=Я|Meadow Flowers=Полевые цветы|Mech=Мех|Mech Arms=Мех-руки|Mecha=Мех|Medium=Средне|Meteor=Метеор|Stone=Камень|Midnight=Полночь|Mini UFO=Мини-НЛО|Mix=Микс|Mixed=Микс|Monarch=Монарх|Monster Truck=Монстр-трак|Moon=Луна|Morpho=Морфо|Moth=Мотылёк|Mr Ananas=Мистер Ананас|Mushrooms=Грибы|Near You=Рядом с тобой|Nearest=Ближайший|Nebula=Туманность|Neon=Неон|Neon Night=Неоновая ночь|Neon Ring=Неоновое кольцо|Neon Seraph=Неоновый серафим|New=Новый|New Year=Новый год|Nickname=Ник|Night Katana=Ночная катана|Night Storm=Ночная гроза|Night Vision=Ночное зрение|Ninja=Ниндзя|No Leaves=Без листьев|Noir=Нуар|Ocean=Океан|Ocean World=Океан-планета|Odachi=Одати|Off=Выключено|Old Film=Старая плёнка|Old Man=Дед|Old Rocket=Старая ракета|On=Включено|One Color=Один цвет|Oni Katana=Катана они|Open=Открыто|Orbit=Орбита|Over Shoulder=Через плечо|Overhead=Из-за головы|Owl=Сова|Own Run=Свой бег|Palm=Ладонь|Panda=Панда|Parrot=Попугай|Party=Вечеринка|Patchwork=Лоскуты|Patrol=Патруль|Paw=Лапка|Paws=Лапки|Peacock=Павлин|Pearl=Жемчуг|Pelmen=Пельмень|Penguin=Пингвин|Peony=Пион|Petals=Лепестки|Phantom=Фантом|Phoenix=Феникс|Phoenix HD=Феникс HD|Phone=Телефон|Photo Film=Фотоплёнка|Pigeon Boss=Голубь-босс|Pillars=Столпы|Pirate=Пират|Pixels=Пиксели|Plasma=Плазма|Plasma Sword=Плазменный меч|Playing Cards=Игральные карты|Plunger=Вантуз|Poison=Яд|Polaroid=Полароид|Pollen=Пыльца|Pool Noodle=Аква-палка|Popstar=Поп-звезда|Portal=Портал|Portals=Порталы|Princess=Принцесса|Puddle=Лужа|Pulse=Пульс|Puppy=Щенок|Racer=Гонщик|Radar=Радар|Rain=Дождь|Random=Случайно|Raven=Ворон|Raven Feathers=Перья ворона|Raven HD=Ворон HD|Real=Реально|Real Blur=Настоящее размытие|Real Boots=Настоящие ботинки|Reaper=Жнец|Red Giant=Красный гигант|Retro=Ретро|Rhomb=Ромб|Ribbon=Лента|Right=Справа|Ring=Кольцо|Ring And Dot=Кольцо и точка|Ripple=Рябь|Road Sign=Дорожный знак|Robot=Робот|Rose=Роза|Rose Vines=Лозы роз|Royal=Королевский|Royal Blue=Королевский синий|Royal Cone=Королевский конус|Rubber Chicken=Резиновая курица|Rubber Ducks=Резиновые утки|Run=Бег|Rune=Руна|Runes=Руны|Sakura=Сакура|Sakura Katana=Катана сакуры|Sakura Moth=Мотылёк сакуры|Sakura Petals=Лепестки сакуры|Same=Так же|Same As Cursor=Как курсор|Samovar=Самовар|Sandstorm=Песчаная буря|Santa=Санта|Saturn=Сатурн|Scooter=Самокат|Scythe=Коса|Security Cam=Камера слежения|Selfie Stick=Селфи-палка|Separate=Раздельно|Seraph=Серафим|Serpents=Змеи|Shadow=Тень|Shadow Hands=Руки теней|Shark=Акула|Shatter=Разбить|Shattered=Разбитый|Shawarma=Шаурма|Shock Rings=Ударные кольца|Shockwave=Ударная волна|Shopping Cart=Тележка|Shovel=Лопата|Shuriken=Сюрикен|Side=Сбоку|Side Slide=Боком|Skeleton=Скелет|Slash=Разрез|Slide=Скольжение|Slide Left=Влево|Slide Right=Вправо|Slide Up=Вверх|Slime=Слизь|Slow Push=Медленный наезд|Smoke Ring=Кольцо дыма|Sneaky=Крадётся|Sneaky Toes=На цыпочках|Sniper=Снайпер|Snowfall=Снегопад|Snowflake=Снежинка|Snowflakes=Снежинки|Snowmen=Снеговики|Soda Bottles=Газировка|Sofa=Диван|Soft=Мягко|Solar Flare=Солнечная вспышка|Soul=Душа|Soul Reaper=Жнец душ|Space=Космос|Speedometer=Спидометр|Spiral=Спираль|Spirits=Духи|Splash=Брызги|Spotlight=Прожектор|Star Crown=Звёздная корона|Star Fall=Звездопад|Starburst=Взрыв звёзд|Stardust=Звёздная пыль|Stargazer=Звездочёт|Starlight=Свет звёзд|Starling Cloud=Стая скворцов|Steampunk=Стимпанк|Step Back=Шаг назад|Stick=Палка|Stick Man=Человек-палка|Still=На месте|Storm=Гроза|Storm World=Планета бурь|Straw Kasa=Соломенная каса|Strobe=Мигание|Strong=Сильно|Studio=Студия|Stylish=Стильно|Sun=Солнце|Sun Rays=Лучи солнца|Sunny Dust=Солнечная пыль|Sunset=Закат|Sunset Angel=Ангел заката|Superhero=Супергерой|Swagger=Вразвалку|Swallows=Ласточки|Swarm=Рой|Swirls=Завитки|Swords=Мечи|T Shape=Буква T|Tank=Танк|Target=Цель|Thermal=Тепловизор|Thorns=Шипы|Thunder Katana=Катана грома|Tiara=Тиара|To Camera=К камере|Toast=Тост|Together=Вместе|Toggle=Переключать|Torches=Факелы|Tornado=Торнадо|Total Mess=Полный бардак|Toy=Игрушка|Toy + Mage=Игрушка + маг|Tractor=Трактор|Trash Raccoon=Енот из мусорки|Triangle=Треугольник|Trident=Трезубец|Twin Turbines=Две турбины|Two Colors=Два цвета|Two Halves=Две половины|Two Hand Smash=Двумя руками|UFO=НЛО|Underwater=Под водой|Uppercut=Апперкот|VHS Tape=Кассета VHS|Vampire=Вампир|Vampire + Astronaut=Вампир + космонавт|Veil=Вуаль|Venom Dragon=Ядовитый дракон|Vines=Лозы|Violet=Фиолетовый|Void=Пустота|Void Dragon=Дракон пустоты|Vortex=Вихрь|Waist=Пояс|War Hammer=Боевой молот|Warm=Тепло|Watcher=Смотритель|Water=Вода|Web=Паутина|Werewolf=Оборотень|What I Look At=Куда смотрю|While Running=На бегу|White Dwarf=Белый карлик|Whole Map=Вся карта|Willow=Ива|Wind Blades=Клинки ветра|Windmill=Мельница|Wings=Крылья|Witch=Ведьма|Wooden Mallet=Деревянная киянка|X Cross=Крест X|Zen=Дзен|Zombie=Зомби|Zombie + Ninja=Зомби + ниндзя|Zoom=Зум|World=Мир|Move Here=Открыть здесь|Particles=Частицы|Duration=Сколько длится|Freeze Others=Заморозить других|Clear All=Стереть всё|Eyes=Глаза|Abyss=Бездна|Inferno=Пекло|Rainbow=Радуга|Chalk=Мел|Sides=По бокам|Crystals=Кристаллы|Snowman=Снеговик|Distance=Расстояние|Whale=Кит|Mantas=Скаты|Koi=Карпы кои|Goldfish=Золотые рыбки|Sharks=Акулы|Bubbles=Пузыри|Holy Light=Свет с неба|Dark=Тьма|Ocean=Океан|Heaven=Небеса|TV Head=Телевизор|Froggy=Лягух|Mushroom=Гриб|Deep Ocean=Глубина|Sakura Night=Ночь сакуры|Amber=Янтарь|Night=Ночь|White=Белая|Forest=Лес|Cherry=Вишня|Cream=Сливки|Intro Scream=Крик в заставке|Water Light=Блики воды|Sit On Me=Садятся на меня|Pink=Розовые|Paper=Бумажный|Round Red=Круглый красный|Colorful=Разноцветные|CS Hitbox=Хитбоксы CS|Zone Colors=Цвет по зонам|Share with a friend=Поделиться с другом|Paste a friend's code here=Вставь сюда код друга|Share=Поделиться|Load=Загрузить|Making a code...=Делаю код...|Loading...=Загружаю...|No config with this code=Нет конфига с таким кодом|Copy the code and send it to a friend=Скопируй код и отправь другу|No internet: a long code is copied=Нет сети: скопирован длинный код|Copy=Копировать|Fake Name=Новый ник|Any nickname=Любое слово|Hide Player List=Скрыть список игроков|Hide Other Names=Скрыть чужие ники|Match Run Speed=Темп под бег|Body Lean=Наклон тела|Lights=Огни|Warm Gold=Тёплое золото|Ice Blue=Ледяные|Red And Gold=Красный с золотом|Presents=Подарки|Put It Here=Поставить сюда|Bulb Size=Размер лампочек|Sparkler=Бенгальский огонь|Candy Cane=Леденец|Hot Cocoa=Какао|Lantern=Фонарь|Left Hand=Левая рука|Reindeer=Олени|Shake It=Потрясти|Ice Size=Размер льда|Track Time=Сколько видны следы|Spray=Ледяная крошка|Rapid Fire=Очередь|Top=Сверху|Bottom=Снизу|Left Corner=Левый угол|Right Corner=Правый угол|Fireworks At Midnight=Салют в полночь|Show The Party=Показать праздник|Difficulty=Сложность|Easy=Легко|Hard=Сложно|Butcher=Мясник|Field=Поле|Bombs=Бомбы|Numbers=Подсказка числом|Target Size=Размер мишени|Moving=Мишени двигаются|Walls=Стены|Copy Movement=Идти вместе с ним|Others See It=Видят другие|Rejoin=Перезайти|Another Server=Другой сервер|Small Server=Сервер, где мало людей|Rejoin If Connection Lost=Вернуться при обрыве связи|Load After Teleport=Включить скрипт после перехода|Come Back After=Вернуть через, сек|Game Interface=Интерфейс игры|Roblox Interface=Интерфейс Roblox|Mouse Cursor=Курсор мыши|Timer Minutes=Таймер, минут|Text Size=Размер текста|Weave=Уводит вбок|Taps Per Second=Нажатий в секунду|Steady Camera=Камера ровно|Body Turn=Плавный разворот тела|Soft Camera=Мягкая камера|Play Now=Показать сейчас|Seconds=Сколько секунд|Slow Finish=Замедлить конец|Movie=Как в кино|Front=Спереди|Side=Сбоку|Crane Shot=Сверху|Over Shoulder=За плечом|Cinema Bars=Чёрные полосы|Screen Button=Кнопка на экране|Length=Длина|Darkness=Темнота|Eyes=Глаза|Period=За какое время|Today=Сегодня|All Time=Всё время|Tone=Оттенок|Clean=Чистый|Moonlight=Лунный|Light Near You=Свет вокруг тебя|Light Range=Докуда светит|Beams=Лучи|Moths=Мотыльки|Flicker=Мерцание|Lamps At Once=Сколько ламп сразу|Set Or Remove Mark=Поставить или убрать метку|Mark Color=Цвет метки|Stay In Game=Не вылетать за бездействие|Slot 1=Место 1|Slot 2=Место 2|Slot 3=Место 3|Slot 4=Место 4|Slot 5=Место 5|Slot 6=Место 6|Slot 7=Место 7|Slot 8=Место 8|Phrase 1=Фраза 1|Phrase 2=Фраза 2|Phrase 3=Фраза 3|Phrase 4=Фраза 4|Phrase 5=Фраза 5|Phrase 6=Фраза 6|Smoothness=Плавность|Edges=Где|All Around=Со всех сторон|Top And Bottom=Сверху и снизу|Only Bottom=Только снизу|Blue Fire=Синий огонь|Place Here=Поставить здесь|Lightning Inside=Молнии внутри|Body Tint=Красить тело|Name Of What I See=Как это называется|Explosion=Взрыв|Thunder=Гром|Twister=Смерч|Flame Circle=Огненный круг|Meteor Orbit=Метеоры|Torch=Факел|Crystal Ball=Хрустальный шар|Flame Sword=Огненный меч|Inside=Что внутри|Winter=Зима|Splash Hit=Всплеск|Thunder Hit=Разряд|Pallets=Палеты|Windows=Окна|Generators=Генераторы|Exits=Выходы|Labels=Подписи|Open List=Открыть список|Everyone Else=Остальные|Keep Names=Как есть|Hide Names=Спрятать ники|Player 1, 2, 3=Игрок 1, 2, 3|Hints=Подсказки|Steps=Ноги|Glide=Скользят|Back Step=Шагают назад|Game Run=Как в игре|Spins=Обороты|Field Lines=Магнитные линии|Softness=Плавность|Soft Turn=Мягкий поворот|Soft Limbs=Мягкие руки и ноги|Camera Softness=Мягкость камеры|Living Camera=Живая камера|Turn Blur=Размытие на поворотах|Soft Distance=Мягкий дальний план|Soft Light=Мягкий свет|Body Weight=Вес тела|Camera Lag=Инерция камеры|Body Lean=Наклон тела|Look Around=Оглядывается|Jump Key=Клавиша прыжка|Show Jetpack=Показывать ранец|Pause Between=Пауза между кругами|Switch By Look=Менять цель взглядом|Twinkle=Мерцание|Chase=Бегут|Steady=Горят ровно|Mine=Мои|Keep What Plays Now=Оставить то, что играет|Eye Jokes=Подколы глаза|Title=Надпись|Dark Edges=Тёмные края|Hand=Стрелка|New Circle=Новый круг|Non-Stop=Без остановки|Full Body=Всё тело|Butcher Level=Уровень Мясника|Impossible=Невозможно|Cozy Evening=Уютный вечер|Liquid Gold=Жидкое золото|Toxic=Токсин]==]}) do
+	for k, str in pairs({m = [==[AFK Saver=Экономия в AFK|Afterimage=Шлейф-копии|Air Dust=Пыль в воздухе|Air Lines=Линии в воздухе|Aspect Ratio=Растяг экрана|Aura=Аура|Aurora=Северное сияние|Auto Focus=Автофокус|Auto Optimizer=Автооптимизация|Background FPS=FPS в свёрнутом окне|Ballerina=Балерина|Banana Peel=Банановая кожура|Birds=Птицы|Black Hole=Чёрная дыра|Body Trail=След от тела|Bonk Stick=Бонк-дубинка|Camera Look=Стиль камеры|Camera Motion=Живая камера|Cape=Плащ|Car=Машина|Cartoon Run=Мультяшный бег|China Hat=Китайская шляпа|Click Effects=Эффекты клика|Cold Breath=Пар изо рта|Color Filter=Цветофильтр|Comet=Комета|Configs=Конфиги|Constellations=Созвездия|Copycat=Повторюшка|Cosmic Show=Космическое шоу|Creepy Stare=Жуткий взгляд|Crosshair=Прицел|Cursor=Курсор|Cursor Trail=След курсора|Custom FPS=Свой FPS|Custom Model=Свой персонаж|DBD Movement=Бег как в DBD|Detail Cull=Убрать мелочи вдали|Distance Cull=Скрыть дальнее|Dyson Sphere=Сфера Дайсона|Effect Cull=Скрыть дальние эффекты|Element Hands=Стихия в руках|Emote Run=Бег с эмоцией|FOV=Угол обзора|FPS Boost=Буст FPS|FPS Doctor=FPS-доктор|Faint=Обморок|Fast Lighting=Лёгкий свет|Fireworks=Салют|Footsteps=Следы ног|Frame Sync=Ровные кадры|Funny Walk=Смешная походка|Galaxy=Галактика|Glow Orbs=Светящиеся шарики|God Rays=Лучи солнца|Graphics=Графика|Grass Field=Поле травы|Ground Fog=Туман у земли|HD Sky=HD-небо|Halo=Нимб|Health Pulse=Пульс здоровья|Hide Players=Скрыть игроков|Hit Effects=Эффекты удара|Hitbox=Хитбокс|Idle Cinema=Кино при простое|Jump Circles=Круги от прыжка|Keystrokes=Кнопки на экране|Kill Effects=Эффекты убийства|Landing Impact=Удар при падении|Lens Drops=Капли на экране|Lens Flare=Блики объектива|Light Meshes=Лёгкие модели|Light UI=Лёгкий интерфейс|Living Body=Живое тело|Living Path=Живая тропа|Living Wind=Живой ветер|Menu Key=Клавиша меню|Menu Style=Вид меню|Meteor Shower=Метеоритный дождь|Milky Way=Млечный Путь|Moon=Луна|Moonwalk=Лунная походка|Motion Blur=Размытие движения|Nebula=Туманность|No Blur=Без размытия|No Clouds=Без облаков|No Grass=Без травы|No Highlights=Без подсветки|No Lights=Без ламп|No PBR=Без PBR|No Particles=Без частиц|No Post Effects=Без фильтров игры|No Reflections=Без отражений|No Shadows=Без теней|No Textures=Без текстур|Orbit=Орбита|Physics Saver=Экономия физики|Planet=Планета|Player Glow=Свечение игрока|Player LOD=Игроки вдали проще|Potato Graphics=Графика-картошка|Power Up=Прокачка силы|Puddles=Лужи|Pulsar=Пульсар|Quasar=Квазар|Rainbow=Радуга|Real Clouds=Живые облака|Real Materials=Реальные материалы|Real Water=Реальная вода|Render Quality=Качество картинки|Run Circle=Круг при беге|Scenes=Готовые сцены|Self Chams=Подсветка себя|Simple Avatars=Простые аватары|Simple Water=Простая вода|Skinchanger=Смена скина|Sky Dive=Полёт в падении|Sky Fall=Падает с неба|Sky Shaders=Шейдеры неба|Skybox=Своё небо|Small Shadows=Мелкие тени|Smart Effects=Умные эффекты|Smart Quality=Умное качество|Snow=Снег|Soft Shadows=Мягкие тени|Solar Eclipse=Солнечное затмение|Sound Cull=Скрыть дальние звуки|Space Light=Свет от космоса|Spirit Pet=Питомец|Star Cluster=Звёздное скопление|Star Dust=Звёздная пыль|Star Merger=Слияние звёзд|Stats=Статистика|Sun=Солнце|Supernova=Сверхновая|TON 618=TON 618|Target=Цель|Tentacles=Щупальца|Text Ring=Кольцо из текста|Theme=Тема|Time Control=Время суток|UI Cull=Скрыть лишний интерфейс|Vampire Star=Звезда-вампир|Watermark=Надпись Eyevent|Weapons=Летающее оружие|Weather Moods=Погода|Wet World=Мокрый мир|Wind Trails=Следы ветра|Wings=Крылья|Wormhole=Кротовая нора|Zoom=Зум|Time Stop=Остановка времени|Air Paint=Рисование в воздухе|Shadow Clones=Двойники|Floating Rocks=Парящие камни|Sky Giant=Гигант в небе|Air Fish=Рыбы в воздухе|Sky Strike=Удар с неба|Butterflies=Бабочки|Sky Lanterns=Небесные фонарики|Streamer Mode=Режим стримера|Garland=Гирлянда на тебе|In Hand=В руке|Santa Sleigh=Сани Санты|Snowballs=Снежки|New Year Timer=До Нового года|Skill Check=Скилл-чеки|Bombs=Бомбы|Reaction=Реакция|Aim Trainer=Прицел|Memory=Память|Click Speed=Скорость клика|Server Tools=Серверы|Video Mode=Режим съёмки|Stopwatch=Секундомер|Notes=Заметки|Replay=Повтор|My Day=Мой день|Bright Night=Яркая ночь|Living Lamps=Живые лампы|Emote Wheel=Колесо эмоций|Quick Chat=Быстрые фразы|Compass=Компас|Campfire=Костёр|Asteroid Belt=Пояс астероидов|Element Body=Тело стихии|Object Outline=Обводка предметов|Nicknames=Ники игроков|Smooth Picture=Плавная картинка|Basic Setup=Базовый|Beautiful Setup=Красивый|DBD Setup=ДБД вайб|Winter Setup=Зимний|Movie Setup=Киношный|Night Setup=Ночной|Max FPS Setup=Максимум FPS]==], s = [==[3D Clothes=3D-одежда|3D Previews=3D-картинки|Accent=Главный цвет|Accessories=Аксессуары|Air=Воздух|Air Streams=Потоки воздуха|Alive=Живость|Amount=Количество|Angle=Угол|Any Green Floor=Любой зелёный пол|Area=Площадь|Attacks=Атаки|Avoid Walls=Обходить стены|Back To Right Shift=Вернуть Right Shift|Bend=Изгиб|Bend Under You=Гнётся под тобой|Best Lighting=Лучший свет|Blur=Размытие|Blur Near=Размытие вблизи|Blurred Near=Мутно вблизи|Body Light=Свет от тела|Breath=Дыхание|Breathe=Дышит|Breathing=Дыхание|Brightness=Яркость|Burst=Вспышка|By Itself=Само|Camera Shake=Тряска камеры|Camera Zoom=Приближение камеры|Car=Машина|Catalog Dance=Танец из каталога|Catch Any Emote=Ловить любую эмоцию|Center Dot=Точка в центре|Character=Персонаж|Charge Time=Время зарядки|Check This Game=Проверить эту игру|Click Pop=Отклик на клик|Click Sound=Звук клика|Click To Swing=Бить по клику|Clouds=Облака|Color=Цвет|Color 2=Цвет 2|Color Light=Цветной свет|Colors=Цвета|Companion=Спутник|Configs=Конфиги|Copy Jumps=Повторять прыжки|Copy Turns=Повторять повороты|Corners=Углы|Count=Количество|Count (0 = auto)=Количество (0 - само)|Counter=Счётчик|Cover Ground=Накрыть землю|Cracks=Трещины|Cursor=Курсор|Cycle=Цикл|Cycle Speed=Скорость смены|Damage Numbers=Цифры урона|Darkness=Темнота|Day Cycle=Смена дня|Debris=Обломки|Density=Густота|Depth of Field=Глубина резкости|Details=Детали|Direction=Направление|Distance=Расстояние|Double=Двойной|Drift=Дрейф|Drips=Капли|Drop One=Бросить одну|Dry Indoors=Сухо в домах|Dust=Пыль|Dust Glow=Свечение пыли|Echo=Эхо|Effects Glow=Свечение эффектов|Element=Стихия|Emote Props=Предметы в эмоциях|Engine Sound=Звук мотора|Eruptions=Извержения|Exhaust=Выхлоп|Eye Adaptation=Привыкание глаз|Eye Contact=Смотрит в глаза|FPS=FPS|Fade Colors=Перелив цвета|Falling Matter=Падающее вещество|Feet On Steps=Ноги на ступенях|Fill=Заливка|Filter=Фильтр|Find Emote=Найти эмоцию|Fireballs=Огненные шары|Fix Top 3=Исправить топ-3|Flame=Пламя|Flap=Взмах|Flash=Вспышка|Flat Clothes=Плоская одежда|Flow=Течение|Focus On=Фокус на|Fog Banks=Клубы тумана|Follow Me=За мной|Follow Mouse=За мышкой|Follow Sun=За солнцем|Formation=Построение|Freeze After=Замереть через|From=Откуда|Fur=Шерсть|Game Blur=Размытие игры|Game Depth of Field=Глубина резкости игры|Gap=Зазор|Gas Halo=Газовое кольцо|Glass=Стекло|Glow=Свечение|Grain=Зерно|Ground Dust=Пыль с земли|Ground Glow=Свет на земле|Grow On Speed=Растёт от скорости|Gusts=Порывы|HD Pixels=Чёткие пиксели|HUD In Menu Color=Панели в цвет меню|Hair Motion=Движение волос|Hand Trails=Следы от рук|Haze=Дымка|Head Dot=Точка на голове|Headlights=Фары|Heal Glow=Свет лечения|Health Bar=Полоса здоровья|Heat Glow=Жар|Height=Высота|Help Reach It=Помочь дотянуть|Hide After=Скрыть через|Hit Flash=Вспышка удара|Hold On Run=Держать на бегу|Hold Pose=Держать позу|Hole Color=Цвет дыры|Host Galaxy=Своя галактика|Hour=Час|Idle Sway=Покачивание|In Front=Спереди|Info=Инфо|Info Card=Карточка|Intensity=Сила|Intro=Заставка|Intro Sound=Звук заставки|Item=Предмет|Jerk Angle=Угол рывка|Jerk Speed=Скорость рывка|Jets=Струи|Joint Color=Цвет суставов|Jump Kick=Толчок прыжка|Keep FPS=Держать FPS|Keep Friends=Оставить друзей|Keep Players=Оставить игроков|Keep Sharp=Держать чёткость|Key=Клавиша|Keys Per Second=Нажатий в секунду|Kind=Тип|Lag=Отставание|Land On Floor=Падать на пол|Landing=Приземление|Language=Язык|Leaf Amount=Количество листьев|Lean=Наклон|Leaves=Листья|Left Element=Стихия левой руки|Legs=Ноги|Length=Длина|Level=Уровень|Life=Живость|Lifetime=Время жизни|Light=Свет|Light Beams=Лучи света|Light Effects=Световые эффекты|Light Spots=Пятна света|Light The Map=Освещать карту|Limit=Предел|Line Width=Толщина линий|Living Background=Живой фон|Living Light=Живой свет|Load last on start=Включать последний при запуске|Lock Size=Размер замка|Logo Entrance=Как прилетает аватарка|Look=Вид|Look Around=Осматриваться|Look Away=Смотреть в сторону|Look Smooth=Плавный взгляд|Low Meshes=Простые модели|Lumps=Комки|Mark=Метка|Material=Материал|Max=Максимум|Max Players=Максимум игроков|Memory=Память|Menu Color=Цвет меню|Menu Layout=Вид меню|Layout=Вид меню|Min Damage=Минимальный урон|Min Level=Минимальный уровень|Min Size=Минимальный размер|Min Speed=Минимальная скорость|Mirror Ball=Зеркальный шар|Mode=Режим|Model=Модель|Monitor=Монитор|Moon At Night=Луна ночью|Moons=Спутники|Motion=Движение|Motion Blur=Размытие движения|Mouse Clicks=Клики мыши|Move Spread=Разброс на ходу|Movement=Движение|Moving Moon=Луна движется|My Death=Моя смерть|NPCs=NPC|Names=Имена|Nature=Природа|Neon Color=Цвет неона|Next Key=Клавиша «дальше»|Next Player=Следующий игрок|Next Target=Следующая цель|Nick=Ник|No Accessories=Без аксессуаров|No Shadows=Без теней|Notifications=Уведомления|Nova Flashes=Вспышки новой|Object Glow=Свет предметов|On Death=При смерти|On Leave=При выходе|On Me=На мне|On Speed=От скорости|Only In Cold=Только на холоде|Only Standing=Только стоя|Opacity=Плотность|Open Emotes=Открыть эмоции|Open Menu=Открыть меню|Open Sky Only=Только под небом|Opening=Открытие|Other Players=Другие игроки|Outline=Обводка|Output=Вывод|Own Color=Свой цвет|Own Paint=Своя краска|Pace=Темп|Paint=Раскраска|Paint Sharper=Чётче краски|Palette=Палитра|Panels=Панели|Part Size=Размер деталей|Path=Путь|Pattern=Узор|Pause=Пауза|Performance=Производительность|Pet=Питомец|Phase=Фаза|Pieces=Куски|Ping=Пинг|Place=Место|Play From The Start=Сначала|Players=Игроки|Popups=Всплывашки|Pose=Поза|Position=Положение|Power=Сила|Power Hit=Мощный удар|Preset=Готовый набор|Preview Window=Окошко с персонажем|Prominences=Протуберанцы|Quality=Качество|Radius=Радиус|Rain Curtain=Стена дождя|Rain Drops=Капли дождя|Rainbow=Радуга|Random Ways=Разные пути|Range=Дальность|Ratio=Соотношение|Real Colors=Реальные цвета|Real Time=Реальное время|Reflections=Отражения|Repeat=Повторять|Rim=Кромка|Rings=Кольца|Rotate=Вращать|Run Legs=Ноги при беге|Running Light=Бегущий огонёк|Save In Menu=Экономить в меню|Scale=Размер меню|Scan Lines=Полосы экрана|Scene=Сцена|Screen Button=Кнопка на экране|Second Color=Второй цвет|See Through=Видно сквозь стены|Session=Время в игре|Shake=Тряска|Share Me=Показывать меня другим|Sharp Zone=Чёткая зона|Shift Lock=Shift Lock|Shine=Блеск|Shoot=Стрелять|Shooting Stars=Падающие звёзды|Shot=Выстрел|Shoulder=Плечо|Show=Показывать|Show Others=Видеть других|Show Closer Than=Показывать ближе чем|Show Me Now=Показать сейчас|Shuffle Every=Менять каждые|Simple Glass=Простое стекло|Size=Размер|Skid Marks=Следы шин|Skin=Оформление|Sky=Небо|Slip Power=Сила скольжения|Smoke=Дым|Smooth=Плавность|Snow=Снег|Soft Colors=Мягкие цвета|Soft Light=Мягкий свет|Soft Shadows=Мягкие тени|Sound=Звук|Sound Volume=Громкость|Sounds=Звуки|Source=Источник|Sparkle=Блёстки|Sparks=Искры|Speed=Скорость|Speed Feel=Чувство скорости|Speed Zoom=Зум от скорости|Spin=Вращение|Squash=Сплющивание|Star=Звезда|Star Size=Размер звёзд|Stars=Звёзды|Start Below=Начать ниже|Steady FPS=Ровный FPS|Step Bob=Качка шага|Step Ripples=Круги от шагов|Stone=Камень|Stop Emote=Остановить эмоцию|Stop Key=Клавиша «стоп»|Streak=Полоса|Strength=Сила|Strike=Удар|Style=Стиль|Sun Side=Сторона солнца|Suspension=Подвеска|Sway=Качание|Sway Speed=Скорость качания|Swing=Замах|Tag=Значок над головой|Target FPS=Нужный FPS|Targets=Сколько целей|Team Colors=Цвета команд|Tell The Rate=Показать частоту|Tempo=Темп|Text=Текст|Text Outlines=Обводка текста|Thickness=Толщина|Through Walls=Сквозь стены|Tiles=Плитки|Tilt=Наклон|Tilt Head=Наклон головы|Time=Время|Top Color=Цвет верха|Top Speed=Макс. скорость|Torn Star=Разорванная звезда|Trail=След|Trail Glow=Свет следа|Trail Length=Длина следа|Trails=Следы|Transparency=Прозрачность|Tricks=Трюки|Turn everything off=Выключить всё|Turns Per Second=Оборотов в секунду|Type=Тип|Underglow=Подсветка дна|Unlimited=Без предела|Unload script=Убрать скрипт|Videos=Видео|Wait=Ждать|Walk=Ходьба|Wave=Волна|Waves=Волны|Weapon=Оружие|Weather=Погода|Weight=Вес|Wetness=Влажность|What blurs my screen?=Что мылит экран?|Wheel Size=Размер колёс|Where=Где|Who=Кто|Wide View=Широкий вид|Width=Ширина|Wind=Ветер|Wind Lines=Линии ветра|Window Key=Клавиша окна|Wood=Дерево|Words=Слова|Your FPS=Твой FPS10 Seconds=10 секунд|100 Hz=100 Гц|120 Hz=120 Гц|144 Hz=144 Гц|165 Hz=165 Гц|180 Hz=180 Гц|240 Hz=240 Гц|30 Hz=30 Гц|45 Hz=45 Гц|60 Hz=60 Гц|75 Hz=75 Гц|90 Hz=90 Гц|All In Turn=Все по очереди|Always=Всегда|Always Flap=Машут всегда|Anamorphic=Кино-блик|Angel=Ангел|Angel HD=Ангел HD|Archangel=Архангел|Arms Back=Руки назад|Around=Вокруг|Arrow=Стрелка|Arrows=Стрелки|Ash=Пепел|Astronaut=Космонавт|At Night=Ночью|Atom=Атом|Aurora=Сияние|Auto=Само|Autumn=Осень|Autumn Leaves=Осенние листья|Avatar=Аватар|Axolotl=Аксолотль|Baby Dragon=Дракончик|Baguette=Багет|Balanced=Средне|Balloons=Шарики|Banana=Банан|Bare Feet=Босиком|Barred=С перемычкой|Baseball Bat=Бита|Bat=Летучая мышь|Bathtub=Ванна|Battle Axe=Боевой топор|Bee=Пчела|Behind=Сзади|Behind The Back=Из-за спины|Behind You=За тобой|Big Ape=Большая обезьяна|Black Hole=Чёрная дыра|Blades=Лезвия|Blaster=Бластер|Blizzard=Метель|Blood=Кровь|Blood Moon=Кровавая луна|Blood Raven=Кровавый ворон|Blossom=Цветение|Blue=Синий|Blue Giant=Голубой гигант|Boba=Боба-чай|Bolt=Молния|Bone Spine=Костяной хребет|Bones=Кости|Boots=Ботинки|Boss Pigeon=Голубь-босс|Both=Оба|Both Hands=Обе руки|Brackets=Скобки|Bright=Ярко|Bubble=Пузырь|Bubbles=Пузыри|Bubbly=Пузыристый|Bumper Car=Машинка из парка|Bundle ID=ID набора|Bunny=Кролик|Bunny Hop=Прыжки кролика|Butterflies=Бабочки|Butterfly=Бабочка|Cactus=Кактус|Calm=Спокойно|Candle Rite=Обряд свечей|Candy=Конфета|Captain=Капитан|Carbon=Карбон|Cards=Карточки|Cartoon=Мультик|Cash=Деньги|Cat=Кот|Catwalk=Подиум|Chains=Цепи|Chainsaw=Бензопила|Chaotic=Хаос|Chess=Шахматы|Chevron=Галочка|Chromatic=Радужный|Circle=Круг|City World=Город-планета|Classic=Классика|Claw=Коготь|Clear=Ясно|Clock=Часы|Clockwork=Механизм|Coins=Монеты|Cold Air=Холодный воздух|Cold Cinema=Холодное кино|Columns=Колонки|Comet=Комета|Comic=Комикс|Compass=Компас|Cone Boss=Босс-конус|Confetti=Конфетти|Confident=Уверенно|Constellation=Созвездие|Coral=Коралл|Cosmic=Космос|Cowboy=Ковбой|Crab=Краб|Crack=Трещина|Crackle=Треск|Crane=Журавль|Crimson=Багровый|Cross=Крест|Crown=Корона|Crystal=Кристалл|Crystal Cone=Кристальный конус|Crystal Shards=Осколки кристалла|Crystals=Кристаллы|Cucumber=Огурец|Cursed Flame=Проклятое пламя|Cyber=Кибер|Cyber Katana=Кибер-катана|DNA=ДНК|Dagger=Кинжал|Dandelion=Одуванчик|Dark Rift=Тёмный разлом|Demon=Демон|Desert World=Пустыня|Diamond=Алмаз|Diamonds=Алмазы|Digital=Цифровой|Divine=Божественный|Dome=Купол|Donuts=Пончики|Dot=Точка|Dragon=Дракон|Dragon Cannon=Пушка дракона|Dragon HD=Дракон HD|Dragonfly=Стрекоза|Dreamy=Как во сне|Drift Coupe=Дрифт-купе|Drifting=Плывёт|Drill=Дрель|Drizzle=Морось|Drone=Дрон|Droplet=Капля|Drunk=Пьяный|Duck=Утка|Dust Away=Рассыпаться|Eagle=Орёл|Earth=Земля|Economy=Экономно|Electric=Ток|Embers=Угольки|Emerald=Изумруд|Emperor=Император|Energy Ribbons=Ленты энергии|Equalizer=Эквалайзер|Eye=Глаз|Fairy=Фея|Fallen=Падший|Fan=Веер|Fast=Быстро|Feathers=Перья|Fedora=Федора|Feet=Ноги|Fire=Огонь|Firebird=Жар-птица|Fireflies=Светлячки|Firefly=Светлячок|Firework=Салют|Flat=Плоско|Float=Парит|Flower=Цветок|Flower Crown=Венок|Flowers=Цветы|Foam Hammer=Поролоновый молот|Fog=Туман|Fogged Glass=Запотевшее стекло|Folded=Сложены|ForceField=Силовое поле|Forest=Лес|Four Dots=Четыре точки|Four Parts=Четыре части|Fox Spirit=Дух лисы|Free=Свободно|Freeze=Заморозка|Frog=Лягушка|From Above=Сверху|From Below=Снизу|From The Left=Слева|Frost=Иней|Frozen=Лёд|Frozen Spear=Ледяное копьё|Frying Pan=Сковородка|Full=Полный|Full Turn=Полный оборот|Galaxy=Галактика|Game Sky=Небо игры|Gargoyle=Горгулья|Gas Giant=Газовый гигант|Gem=Самоцвет|Geometry=Геометрия|Ghost=Призрак|Ghosts=Призраки|Giant Fish=Огромная рыба|Giant Lollipop=Огромный леденец|Glitch=Глитч|Glitch Cubes=Глитч-кубы|Gold=Золото|Golden Dragon=Золотой дракон|Golden Hour=Золотой час|Golden Wyrm=Золотой змей|Golem=Голем|Golf Club=Клюшка|Gradient=Градиент|Grand Design=Большая спираль|Grasping Hands=Хватающие руки|Grass=Трава|Gravestone=Надгробие|Greatsword=Двуручный меч|Green Leaves=Зелёные листья|Guard=Охрана|Guitar=Гитара|Gulls=Чайки|Hail=Град|Halberd=Алебарда|Halo=Нимб|Hands=Руки|Hands + Feet=Руки и ноги|Heart=Сердце|Hearts=Сердца|Heat Wave=Жара|Heavy=Тяжело|Helix=Спираль|Hero=Герой|Heroic=Геройски|Hex=Соты|Hidden=Скрыто|Hold=Держать|Hologram=Голограмма|Holy Sword=Святой меч|Hover Bike=Летающий байк|I Look At=На кого смотрю|Ice=Лёд|Ice Crown=Ледяная корона|Ice Dragon=Ледяной дракон|Ice Shards=Осколки льда|Ice Spikes=Ледяные шипы|In Winter=Зимой|Inflate=Раздуть|Ink=Чернила|Insane=Безумно|Jeep=Джип|Jellyfish=Медуза|Jerky=Рывками|Jump Smash=Удар в прыжке|Katana=Катана|Keyboard=Клавиатура|King=Король|Knight=Рыцарь|Kraken=Кракен|Kunai=Кунай|Lanterns=Фонарики|Laser Cage=Лазерная клетка|Laurel=Лавры|Lava=Лава|Left=Слева|Left Alt=Левый Alt|Levitation=Левитация|Light Lines=Линии света|Light Wall=Стена света|Lightest=Самый лёгкий|Lightning=Молния|Loaf Cat=Кот-батон|Lotus=Лотос|Low Hero=Низко, геройски|Luna Moth=Лунный мотылёк|Mage=Маг|Mage + Toy=Маг + игрушка|Magic=Магия|Magic Books=Книги магии|Magic Carpet=Ковёр-самолёт|Magic Circle=Магический круг|Magic Staff=Посох|Magma=Магма|Magma Dragon=Дракон магмы|March=Марш|Mars=Марс|Matrix=Матрица|Me=Я|Meadow Flowers=Полевые цветы|Mech=Мех|Mech Arms=Мех-руки|Mecha=Мех|Medium=Средне|Meteor=Метеор|Stone=Камень|Midnight=Полночь|Mini UFO=Мини-НЛО|Mix=Микс|Mixed=Микс|Monarch=Монарх|Monster Truck=Монстр-трак|Moon=Луна|Morpho=Морфо|Moth=Мотылёк|Mr Ananas=Мистер Ананас|Mushrooms=Грибы|Near You=Рядом с тобой|Nearest=Ближайший|Nebula=Туманность|Neon=Неон|Neon Night=Неоновая ночь|Neon Ring=Неоновое кольцо|Neon Seraph=Неоновый серафим|New=Новый|New Year=Новый год|Nickname=Ник|Night Katana=Ночная катана|Night Storm=Ночная гроза|Night Vision=Ночное зрение|Ninja=Ниндзя|No Leaves=Без листьев|Noir=Нуар|Ocean=Океан|Ocean World=Океан-планета|Odachi=Одати|Off=Выключено|Old Film=Старая плёнка|Old Man=Дед|Old Rocket=Старая ракета|On=Включено|One Color=Один цвет|Oni Katana=Катана они|Open=Открыто|Orbit=Орбита|Over Shoulder=Через плечо|Overhead=Из-за головы|Owl=Сова|Own Run=Свой бег|Palm=Ладонь|Panda=Панда|Parrot=Попугай|Party=Вечеринка|Patchwork=Лоскуты|Patrol=Патруль|Paw=Лапка|Paws=Лапки|Peacock=Павлин|Pearl=Жемчуг|Pelmen=Пельмень|Penguin=Пингвин|Peony=Пион|Petals=Лепестки|Phantom=Фантом|Phoenix=Феникс|Phoenix HD=Феникс HD|Phone=Телефон|Photo Film=Фотоплёнка|Pigeon Boss=Голубь-босс|Pillars=Столпы|Pirate=Пират|Pixels=Пиксели|Plasma=Плазма|Plasma Sword=Плазменный меч|Playing Cards=Игральные карты|Plunger=Вантуз|Poison=Яд|Polaroid=Полароид|Pollen=Пыльца|Pool Noodle=Аква-палка|Popstar=Поп-звезда|Portal=Портал|Portals=Порталы|Princess=Принцесса|Puddle=Лужа|Pulse=Пульс|Puppy=Щенок|Racer=Гонщик|Radar=Радар|Rain=Дождь|Random=Случайно|Raven=Ворон|Raven Feathers=Перья ворона|Raven HD=Ворон HD|Real=Реально|Real Blur=Настоящее размытие|Real Boots=Настоящие ботинки|Reaper=Жнец|Red Giant=Красный гигант|Retro=Ретро|Rhomb=Ромб|Ribbon=Лента|Right=Справа|Ring=Кольцо|Ring And Dot=Кольцо и точка|Ripple=Рябь|Road Sign=Дорожный знак|Robot=Робот|Rose=Роза|Rose Vines=Лозы роз|Royal=Королевский|Royal Blue=Королевский синий|Royal Cone=Королевский конус|Rubber Chicken=Резиновая курица|Rubber Ducks=Резиновые утки|Run=Бег|Rune=Руна|Runes=Руны|Sakura=Сакура|Sakura Katana=Катана сакуры|Sakura Moth=Мотылёк сакуры|Sakura Petals=Лепестки сакуры|Same=Так же|Same As Cursor=Как курсор|Samovar=Самовар|Sandstorm=Песчаная буря|Santa=Санта|Saturn=Сатурн|Scooter=Самокат|Scythe=Коса|Security Cam=Камера слежения|Selfie Stick=Селфи-палка|Separate=Раздельно|Seraph=Серафим|Serpents=Змеи|Shadow=Тень|Shadow Hands=Руки теней|Shark=Акула|Shatter=Разбить|Shattered=Разбитый|Shawarma=Шаурма|Shock Rings=Ударные кольца|Shockwave=Ударная волна|Shopping Cart=Тележка|Shovel=Лопата|Shuriken=Сюрикен|Side=Сбоку|Side Slide=Боком|Skeleton=Скелет|Slash=Разрез|Slide=Скольжение|Slide Left=Влево|Slide Right=Вправо|Slide Up=Вверх|Slime=Слизь|Slow Push=Медленный наезд|Smoke Ring=Кольцо дыма|Sneaky=Крадётся|Sneaky Toes=На цыпочках|Sniper=Снайпер|Snowfall=Снегопад|Snowflake=Снежинка|Snowflakes=Снежинки|Snowmen=Снеговики|Soda Bottles=Газировка|Sofa=Диван|Soft=Мягко|Solar Flare=Солнечная вспышка|Soul=Душа|Soul Reaper=Жнец душ|Space=Космос|Speedometer=Спидометр|Spiral=Спираль|Spirits=Духи|Splash=Брызги|Spotlight=Прожектор|Star Crown=Звёздная корона|Star Fall=Звездопад|Starburst=Взрыв звёзд|Stardust=Звёздная пыль|Stargazer=Звездочёт|Starlight=Свет звёзд|Starling Cloud=Стая скворцов|Steampunk=Стимпанк|Step Back=Шаг назад|Stick=Палка|Stick Man=Человек-палка|Still=На месте|Storm=Гроза|Storm World=Планета бурь|Straw Kasa=Соломенная каса|Strobe=Мигание|Strong=Сильно|Studio=Студия|Stylish=Стильно|Sun=Солнце|Sun Rays=Лучи солнца|Sunny Dust=Солнечная пыль|Sunset=Закат|Sunset Angel=Ангел заката|Superhero=Супергерой|Swagger=Вразвалку|Swallows=Ласточки|Swarm=Рой|Swirls=Завитки|Swords=Мечи|T Shape=Буква T|Tank=Танк|Target=Цель|Thermal=Тепловизор|Thorns=Шипы|Thunder Katana=Катана грома|Tiara=Тиара|To Camera=К камере|Toast=Тост|Together=Вместе|Toggle=Переключать|Torches=Факелы|Tornado=Торнадо|Total Mess=Полный бардак|Toy=Игрушка|Toy + Mage=Игрушка + маг|Tractor=Трактор|Trash Raccoon=Енот из мусорки|Triangle=Треугольник|Trident=Трезубец|Twin Turbines=Две турбины|Two Colors=Два цвета|Two Halves=Две половины|Two Hand Smash=Двумя руками|UFO=НЛО|Underwater=Под водой|Uppercut=Апперкот|VHS Tape=Кассета VHS|Vampire=Вампир|Vampire + Astronaut=Вампир + космонавт|Veil=Вуаль|Venom Dragon=Ядовитый дракон|Vines=Лозы|Violet=Фиолетовый|Void=Пустота|Void Dragon=Дракон пустоты|Vortex=Вихрь|Waist=Пояс|War Hammer=Боевой молот|Warm=Тепло|Watcher=Смотритель|Water=Вода|Web=Паутина|Werewolf=Оборотень|What I Look At=Куда смотрю|While Running=На бегу|White Dwarf=Белый карлик|Whole Map=Вся карта|Willow=Ива|Wind Blades=Клинки ветра|Windmill=Мельница|Wings=Крылья|Witch=Ведьма|Wooden Mallet=Деревянная киянка|X Cross=Крест X|Zen=Дзен|Zombie=Зомби|Zombie + Ninja=Зомби + ниндзя|Zoom=Зум|World=Мир|Move Here=Открыть здесь|Particles=Частицы|Duration=Сколько длится|Freeze Others=Заморозить других|Clear All=Стереть всё|Eyes=Глаза|Abyss=Бездна|Inferno=Пекло|Rainbow=Радуга|Chalk=Мел|Sides=По бокам|Crystals=Кристаллы|Snowman=Снеговик|Distance=Расстояние|Whale=Кит|Mantas=Скаты|Koi=Карпы кои|Goldfish=Золотые рыбки|Sharks=Акулы|Bubbles=Пузыри|Holy Light=Свет с неба|Dark=Тьма|Ocean=Океан|Heaven=Небеса|TV Head=Телевизор|Froggy=Лягух|Mushroom=Гриб|Deep Ocean=Глубина|Sakura Night=Ночь сакуры|Amber=Янтарь|Night=Ночь|White=Белая|Forest=Лес|Cherry=Вишня|Cream=Сливки|Intro Scream=Крик в заставке|Water Light=Блики воды|Sit On Me=Садятся на меня|Pink=Розовые|Paper=Бумажный|Round Red=Круглый красный|Colorful=Разноцветные|CS Hitbox=Хитбоксы CS|Zone Colors=Цвет по зонам|Share with a friend=Поделиться с другом|Paste a friend's code here=Вставь сюда код друга|Share=Поделиться|Load=Загрузить|Making a code...=Делаю код...|Loading...=Загружаю...|No config with this code=Нет конфига с таким кодом|Copy the code and send it to a friend=Скопируй код и отправь другу|No internet: a long code is copied=Нет сети: скопирован длинный код|Copy=Копировать|Fake Name=Новый ник|Any nickname=Любое слово|Hide Player List=Скрыть список игроков|Hide Other Names=Скрыть чужие ники|Match Run Speed=Темп под бег|Body Lean=Наклон тела|Lights=Огни|Warm Gold=Тёплое золото|Ice Blue=Ледяные|Red And Gold=Красный с золотом|Presents=Подарки|Put It Here=Поставить сюда|Bulb Size=Размер лампочек|Sparkler=Бенгальский огонь|Candy Cane=Леденец|Hot Cocoa=Какао|Lantern=Фонарь|Left Hand=Левая рука|Reindeer=Олени|Shake It=Потрясти|Ice Size=Размер льда|Track Time=Сколько видны следы|Spray=Ледяная крошка|Rapid Fire=Очередь|Top=Сверху|Bottom=Снизу|Left Corner=Левый угол|Right Corner=Правый угол|Fireworks At Midnight=Салют в полночь|Show The Party=Показать праздник|Difficulty=Сложность|Easy=Легко|Hard=Сложно|Butcher=Мясник|Field=Поле|Bombs=Бомбы|Numbers=Подсказка числом|Target Size=Размер мишени|Moving=Мишени двигаются|Walls=Стены|Copy Movement=Идти вместе с ним|Others See It=Видят другие|Rejoin=Перезайти|Another Server=Другой сервер|Small Server=Сервер, где мало людей|Rejoin If Connection Lost=Вернуться при обрыве связи|Load After Teleport=Включить скрипт после перехода|Come Back After=Вернуть через, сек|Game Interface=Интерфейс игры|Roblox Interface=Интерфейс Roblox|Mouse Cursor=Курсор мыши|Timer Minutes=Таймер, минут|Text Size=Размер текста|Weave=Уводит вбок|Taps Per Second=Нажатий в секунду|Steady Camera=Камера ровно|Body Turn=Плавный разворот тела|Soft Camera=Мягкая камера|Play Now=Показать сейчас|Seconds=Сколько секунд|Slow Finish=Замедлить конец|Movie=Как в кино|Front=Спереди|Side=Сбоку|Crane Shot=Сверху|Over Shoulder=За плечом|Cinema Bars=Чёрные полосы|Screen Button=Кнопка на экране|Length=Длина|Darkness=Темнота|Eyes=Глаза|Period=За какое время|Today=Сегодня|All Time=Всё время|Tone=Оттенок|Clean=Чистый|Moonlight=Лунный|Light Near You=Свет вокруг тебя|Light Range=Докуда светит|Beams=Лучи|Moths=Мотыльки|Flicker=Мерцание|Lamps At Once=Сколько ламп сразу|Set Or Remove Mark=Поставить или убрать метку|Mark Color=Цвет метки|Stay In Game=Не вылетать за бездействие|Slot 1=Место 1|Slot 2=Место 2|Slot 3=Место 3|Slot 4=Место 4|Slot 5=Место 5|Slot 6=Место 6|Slot 7=Место 7|Slot 8=Место 8|Phrase 1=Фраза 1|Phrase 2=Фраза 2|Phrase 3=Фраза 3|Phrase 4=Фраза 4|Phrase 5=Фраза 5|Phrase 6=Фраза 6|Smoothness=Плавность|Edges=Где|All Around=Со всех сторон|Top And Bottom=Сверху и снизу|Only Bottom=Только снизу|Blue Fire=Синий огонь|Place Here=Поставить здесь|Lightning Inside=Молнии внутри|Body Tint=Красить тело|Name Of What I See=Как это называется|Explosion=Взрыв|Thunder=Гром|Twister=Смерч|Flame Circle=Огненный круг|Meteor Orbit=Метеоры|Torch=Факел|Crystal Ball=Хрустальный шар|Flame Sword=Огненный меч|Inside=Что внутри|Winter=Зима|Splash Hit=Всплеск|Thunder Hit=Разряд|Pallets=Палеты|Windows=Окна|Generators=Генераторы|Exits=Выходы|Labels=Подписи|Open List=Открыть список|Everyone Else=Остальные|Keep Names=Как есть|Hide Names=Спрятать ники|Player 1, 2, 3=Игрок 1, 2, 3|Hints=Подсказки|Steps=Ноги|Glide=Скользят|Back Step=Шагают назад|Game Run=Как в игре|Spins=Обороты|Field Lines=Магнитные линии|Softness=Плавность|Soft Turn=Мягкий поворот|Soft Limbs=Мягкие руки и ноги|Camera Softness=Мягкость камеры|Living Camera=Живая камера|Turn Blur=Размытие на поворотах|Soft Distance=Мягкий дальний план|Soft Light=Мягкий свет|Body Weight=Вес тела|Camera Lag=Инерция камеры|Body Lean=Наклон тела|Look Around=Оглядывается|Jump Key=Клавиша прыжка|Show Jetpack=Показывать ранец|Pause Between=Пауза между кругами|Switch By Look=Менять цель взглядом|Twinkle=Мерцание|Chase=Бегут|Steady=Горят ровно|Mine=Мои|Keep What Plays Now=Оставить то, что играет|Eye Jokes=Подколы глаза|Title=Надпись|Dark Edges=Тёмные края|Hand=Стрелка|New Circle=Новый круг|Non-Stop=Без остановки|Full Body=Всё тело|Butcher Level=Уровень Мясника|Impossible=Невозможно|Cozy Evening=Уютный вечер|Liquid Gold=Жидкое золото|Toxic=Токсин|Keep Everything=Оставить насовсем]==]}) do
 		for q in str:gmatch("[^|\n]+") do
 			local a, b = q:match("^(.*)=(.-)$")
 			if a then
@@ -6193,7 +6206,7 @@ function AV.buildMenu()
 		end
 	end
 	local WORDS = {
-		Space = "Космос", Player = "Игрок", Movement = "Движение", Effects = "Эффекты", World = "Мир", Screen = "Экран", Fun = "Рофлы", Games = "Игры", Boost = "Буст", Menu = "Меню", Favorites = "Любимое", Active = "Включено",
+		Auto = "Авто", Space = "Космос", Player = "Игрок", Movement = "Движение", Effects = "Эффекты", World = "Мир", Screen = "Экран", Fun = "Рофлы", Games = "Игры", Boost = "Буст", Menu = "Меню", Favorites = "Любимое", Active = "Включено",
 		Search = "Поиск функций", ["No settings"] = "Настроек нет, просто включи", ["Nothing found"] = "Ничего не нашлось", ["Tap the star on a function"] = "Нажми на звёздочку у функции", ["Nothing is on"] = "Пока ничего не включено",
 		Intro = "Заставка", ["10 Seconds"] = "10 секунд", Fast = "Быстрая", ["Logo Entrance"] = "Как прилетает аватарка", ["Show Now"] = "Показать",
 		["From Below"] = "Снизу", ["From The Left"] = "Слева", ["From Above"] = "Сверху", ["Two Halves"] = "Две половины", ["Four Parts"] = "Четыре части", ["Your Look"] = "Твой вид", ["Drag to turn"] = "Крути пальцем", ["Drag to turn, wheel to zoom"] = "Крути мышкой, зум колесом",
@@ -6201,7 +6214,7 @@ function AV.buildMenu()
 	}
 	-- новые функции этой версии: у них в меню значок NEW
 	local NEWS = {}
-	for _, n in ipairs({"Santa Sleigh", "Garland", "Emote Wheel", "Smooth Picture", "Nicknames", "Campfire", "Asteroid Belt", "Element Body", "Object Outline", "Moonwalk", "Bright Night", "Living Lamps", "Emote Wheel", "Quick Chat", "Compass", "Replay", "My Day", "Server Tools", "Video Mode", "Stopwatch", "Notes", "Garland", "In Hand", "Santa Sleigh", "Snowballs", "New Year Timer", "Skill Check", "Bombs", "Reaction", "Aim Trainer", "Memory", "Click Speed", "Streamer Mode", "Butterflies", "Sky Lanterns", "Bonk Stick", "Hit Effects", "Cursor", "Birds", "Cosmic Show", "Target", "Kill Effects", "Car", "Menu Style", "Theme", "Aura", "Custom Model", "Sky Giant", "Air Fish", "Sky Strike", "Time Stop", "Air Paint", "Shadow Clones", "Floating Rocks"}) do
+	for _, n in ipairs({"Basic Setup", "Beautiful Setup", "DBD Setup", "Winter Setup", "Movie Setup", "Night Setup", "Max FPS Setup", "Santa Sleigh", "Garland", "Emote Wheel", "Smooth Picture", "Nicknames", "Campfire", "Asteroid Belt", "Element Body", "Object Outline", "Moonwalk", "Bright Night", "Living Lamps", "Emote Wheel", "Quick Chat", "Compass", "Replay", "My Day", "Server Tools", "Video Mode", "Stopwatch", "Notes", "Garland", "In Hand", "Santa Sleigh", "Snowballs", "New Year Timer", "Skill Check", "Bombs", "Reaction", "Aim Trainer", "Memory", "Click Speed", "Streamer Mode", "Butterflies", "Sky Lanterns", "Bonk Stick", "Hit Effects", "Cursor", "Birds", "Cosmic Show", "Target", "Kill Effects", "Car", "Menu Style", "Theme", "Aura", "Custom Model", "Sky Giant", "Air Fish", "Sky Strike", "Time Stop", "Air Paint", "Shadow Clones", "Floating Rocks"}) do
 		NEWS[n] = true
 	end
 	-- ЦВЕТА МЕНЮ. Все детали берут цвет по роли, поэтому тему можно менять на ходу.
@@ -6337,7 +6350,7 @@ function AV.buildMenu()
 			ATLAS[w] = Vector2.new(i % 8 * 64, i // 8 * 64)
 			i += 1
 		end
-		ATLAS.Games = ATLAS.cube
+		ATLAS.Games, ATLAS.Auto = ATLAS.cube, ATLAS.starfill
 	end
 	local function ico(parent, name, size, props, role)
 		local pic = new("ImageLabel", {BackgroundTransparency = 1, Size = UDim2.fromOffset(size, size), ImageRectOffset = ATLAS[name] or ATLAS.Effects, ImageRectSize = Vector2.new(64, 64), ImageColor3 = P[role or "sub"] or role}, nil)
@@ -8662,7 +8675,7 @@ function AV.buildMenu()
 		L.one = L.one or L.phone
 		L.bare = L.phone or L.spot -- вкладки одними значками
 		L.wide = L.cards or L.studio
-		L.tabH = L.cards and not IS_PHONE and 29 or 23
+		L.tabH = L.cards and not IS_PHONE and 26 or 20
 		view.L, view.page = L, "list"
 		local v = gui.AbsoluteSize
 		W, H = 620, 350
@@ -31101,7 +31114,7 @@ do
 				local r6 = char_ and char_:FindFirstChild("Right Arm") ~= nil
 				local z = (r6 and 1.25 or 0.68) * v.Size
 				wide = (r6 and 1.7 or 1) * v.Size
-				h.r6, h.kind = r6, kind
+				h.r6, h.kind, h.col = r6, kind, col
 				local function less(s)
 					local out = {}
 					for n, k in ipairs(s.Keypoints) do
@@ -31196,7 +31209,7 @@ do
 						h.zap = (h.zap or 0) - dt
 						if h.zap <= 0 then
 							h.zap = rnd(0.08, 0.3) * (perf.low and 2 or 1)
-							local col = h.lamp.Color
+							local col = h.col
 							AV.vol.zap(folder, at, at + V3(rnd(-1, 1), rnd(-1, 0.7), rnd(-1, 1)).Unit * rnd(0.6, 1.3) * h.z, col, {time = rnd(0.1, 0.22), wide = 0.34 * h.z, forks = 0, jag = 0.2})
 							local mate = hands[1] ~= h and hands[1] or hands[2]
 							if mate and mate.p.CFrame.Y < 9000 and math.random() < 0.16 then
@@ -33359,7 +33372,7 @@ do
 								l.Color = cs(c:Lerp(WHITE, z == 1 and 0.5 or 0.06), c)
 							end
 							if q.light then
-								q.light.Color = c
+								q.light.Color = AV.dim(c)
 							end
 						end
 					end
@@ -39694,7 +39707,7 @@ do
 				end
 			end
 			lamp.Brightness = spark * 9 + 1.4 * step(t, 0.2, 0.4) * (1 - step(t, 1.4, 2.4))
-			lamp.Color = spark > 0.2 and col or RGB(255, 130, 50)
+			lamp.Color = AV.dim(spark > 0.2 and col or RGB(255, 130, 50))
 			smoke.Enabled, ember.Enabled = t > 0.3 and t < 3, t > 0.15 and t < 2.4
 			local burn = step(t, 0.1, 0.3)
 			local j = 0.05 * (1 - step(t, 0.9, 1.6)) * burn
@@ -41537,7 +41550,7 @@ do
 			local full = on >= 1 and 1 or 0
 			local z = (1.6 + 3.4 * k) * (1 + (0.05 + 0.07 * full) * math.sin(t * 38))
 			b.Size = UDim2.fromScale(z, z)
-			haze.ImageColor3, star.ImageColor3, lamp.Color = col, col:Lerp(WHITE, 0.7), col
+			haze.ImageColor3, star.ImageColor3, lamp.Color = col, col:Lerp(WHITE, 0.7), AV.dim(col)
 			haze.ImageTransparency, star.ImageTransparency = 1 - 0.75 * k, 1 - 0.95 * k * k
 			star.Rotation = t * 70 % 360
 			lamp.Brightness = 1.8 * k
@@ -41799,7 +41812,7 @@ do
 			end
 			workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
 			fall.Enabled, fall.Color = q.a > 0.5, cs(q.col:Lerp(WHITE, 0.4), q.col2)
-			lamp.Color, lamp.Brightness = q.col, 1.6 * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col), 1.6 * q.a
 		end
 	end}
 	-- 4 и 5. Знак из двух слоёв: один перед целью, второй за ней. Под светом тёмная тень, поэтому он не теряется на небе
@@ -42060,7 +42073,7 @@ do
 			end
 			hub.CFrame, hub.Size = CF(at), V3(size * 0.8, 0.1, size * 0.8)
 			rise.Enabled, rise.Color = q.a > 0.5, cs(q.col:Lerp(WHITE, 0.4), q.col2)
-			lamp.Color, lamp.Brightness = q.col, 1.8 * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col), 1.8 * q.a
 		end
 	end}
 	-- 11. ЧЁРНАЯ ДЫРА: висит над головой и тянет свет с плеч
@@ -42162,7 +42175,7 @@ do
 				m.b.show(on, i % 2 == 0 and q.col2 or q.col)
 				m.fork.show(on * 0.8, q.col)
 			end
-			lamp.Color, lamp.Brightness = q.col, 2.6 * q.a * shine
+			lamp.Color, lamp.Brightness = AV.dim(q.col), 2.6 * q.a * shine
 		end
 	end}
 	-- 13. ОГОНЬ: кольцо пламени у ног и два огненных витка вокруг тела
@@ -42182,7 +42195,7 @@ do
 			local c = cs(0, q.col:Lerp(WHITE, 0.55), 0.35, q.col, 1, q.col2)
 			burn.Rate, burn.Color = on and 120 * perf.lite(0.5) or 0, c
 			ember.Enabled, ember.Color = on, cs(q.col:Lerp(WHITE, 0.4), q.col2)
-			lamp.Color, lamp.Brightness = q.col, (2 + 0.6 * math.noise(q.t * 7, 3)) * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col), (2 + 0.6 * math.noise(q.t * 7, 3)) * q.a
 			for i, m in ipairs(two) do
 				local a = q.t * 3.1 + i * math.pi
 				local r = q.r * 1.12
@@ -42216,7 +42229,7 @@ do
 			ring(V3(q.mid.X, q.floor - 0.05, q.mid.Z), q.r * 1.12, (2.5 + 0.25 * math.sin(q.t * 2.1)) * q.k * rise, q.t, q.a, tint)
 			hub.CFrame, hub.Size = CF(q.mid.X, q.floor + 0.3, q.mid.Z), V3(q.r * 2.2, 0.2, q.r * 2.2)
 			ember.Enabled, ember.Color = q.a > 0.4, cs(q.col:Lerp(WHITE, 0.5), q.col)
-			lamp.Color, lamp.Brightness = q.col, (2.6 + 0.8 * math.noise(q.t * 7, 3)) * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col), (2.6 + 0.8 * math.noise(q.t * 7, 3)) * q.a
 		end
 	end}
 	-- 15. ГРОЗА: над головой висит тучка, из неё идёт дождь и бьют молнии
@@ -42258,7 +42271,7 @@ do
 					m.s.l.ImageTransparency = 1 - (m.on > 0.62 and 1 or m.on > 0.5 and 0.15 or m.on * 1.6) * q.a
 				end
 			end
-			lamp.Color, lamp.Brightness = q.col:Lerp(WHITE, 0.4), 6 * hot * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col:Lerp(WHITE, 0.4)), 6 * hot * q.a
 		end
 	end}
 	-- 16. МЕТЕОРЫ: пять настоящих камней в огне кружат по наклонным орбитам
@@ -42287,7 +42300,7 @@ do
 				m.tail.Color = cs(0, q.col:Lerp(WHITE, 0.6), 0.4, q.col, 1, q.col2)
 				m.dust.Rate, m.dust.Color = q.a > 0.4 and 12 * perf.lite(0.5) or 0, cs(q.col:Lerp(WHITE, 0.5), q.col2)
 			end
-			lamp.Color, lamp.Brightness = q.col, 2 * q.a
+			lamp.Color, lamp.Brightness = AV.dim(q.col), 2 * q.a
 		end
 	end}
 	-- общий свет для любого стиля: мягкое пятно на земле и тонкий контур тела
@@ -46507,7 +46520,20 @@ do
 					reek.Enabled = false
 				end)
 				AV.jolt(at, 1.2)
-				lamp.Range, lamp.Brightness = 60, kind == 3 and 5 or 9
+				if kind ~= 2 then
+					-- живая молния: ветвистый столб с неба, а от места удара дуги разбегаются по земле
+					local top = at + V3(rnd(-9, 9), 62, rnd(-9, 9))
+					AV.vol.zap(folder, top, at, c, {time = 0.55, wide = 3.4 * k, forks = 5, jag = 0.05})
+					AV.vol.zap(folder, top, at + V3(rnd(-3, 3), 0, rnd(-3, 3)) * k, c, {time = 0.34, wide = 2 * k, forks = 3, jag = 0.06})
+					for i = 1, perf.low and 3 or 7 do
+						local a = i / 7 * TAU + rnd(-0.3, 0.3)
+						AV.vol.zap(folder, at + V3(0, 0.4, 0), at + V3(math.cos(a), 0.02, math.sin(a)) * rnd(4, 9) * k, c, {time = rnd(0.3, 0.75), wide = 1.1 * k, forks = 1, jag = 0.14})
+					end
+				end
+				if floor then
+					AV.vol.ring(folder, floor, 15 * k, floor.Instance:IsA("BasePart") and floor.Instance.Color:Lerp(RGB(200, 192, 180), 0.5) or RGB(180, 172, 160), 1.3)
+				end
+				lamp.Range, lamp.Brightness = 60, kind == 3 and 4 or 6
 				tw(lamp, 0.9, {Brightness = 0})
 				crack.ImageTransparency = 0.05
 				tw(mark, 0.5, {ImageTransparency = 1, Size = UDim2.fromScale(1, 1)}, Enum.EasingStyle.Quad)
@@ -51873,7 +51899,7 @@ do
 					local want = root.Position + V3(0, 2.4, 0) - root.CFrame.LookVector * 0.6
 					at = at and at:Lerp(want, ease(dt, 9)) or want
 					lamp.Parent.CFrame = CF(at)
-					lamp.Color = v.Tone == 3 and RGB(196, 216, 255) or RGB(255, 232, 204)
+					lamp.Color = AV.dim(v.Tone == 3 and RGB(196, 216, 255) or RGB(255, 232, 204))
 					lamp.Range += (v["Light Range"] - lamp.Range) * ease(dt, 4)
 					lamp.Brightness += (0.75 * v.Power * (1 + 0.05 * math.noise(t * 1.7, 3)) - lamp.Brightness) * ease(dt, 4)
 				end, 60)
@@ -52758,7 +52784,7 @@ do
 		AV.animate(4.6, function(u)
 			local t = u * 4.6
 			lamp.Brightness = 9 * math.exp(-t * 6) * (0.85 + 0.15 * math.sin(t * 70))
-			lamp.Color = RGB(255, 214, 150):Lerp(RGB(255, 96, 30), math.min(1, t * 2))
+			lamp.Color = AV.dim(RGB(255, 214, 150):Lerp(RGB(255, 96, 30), math.min(1, t * 2)))
 			for _, r in ipairs(rocks) do
 				local y = r.v.Y * t - 34 * t * t
 				local p = at + V3(r.v.X * t, y, r.v.Z * t)
@@ -53819,6 +53845,151 @@ do
 			end,
 		})
 	end
+end
+-- ВКЛАДКА АВТО: готовые сетапы. Нажал один раз - всё собрано, долго сидеть в настройках не надо.
+-- Внутри только спокойные вещи, которые никому не мешают. Галочками можно убрать лишнее, выключил - всё вернулось, как было
+do
+	local function T(ru, en)
+		return AV.menu and AV.menu.ru and ru or en
+	end
+	local d_ = os.date("*t")
+	local WINTER = d_.month == 12 or d_.month <= 2
+	-- {функция, стоит ли галочка сразу, её настройки}
+	local SETS = {
+		{"Basic Setup", {
+			{"DBD Movement", true}, {"Graphics", true, {Preset = 5, Intensity = 0.35}}, {"Soft Shadows", true}, {"Halo", true, {Style = 1}},
+			{"Snow", WINTER, {Count = 260}}, {"Auto Optimizer", true}, {"Smooth Picture", false}, {"Watermark", false}, {"Crosshair", false}}},
+		{"Beautiful Setup", {
+			{"Graphics", true, {Preset = 4, Intensity = 0.55}}, {"Sky Shaders", true, {Preset = 2}}, {"Soft Shadows", true}, {"Smooth Picture", true}, {"DBD Movement", true},
+			{"Halo", true, {Style = 1}}, {"Living Wind", true}, {"Air Dust", true}, {"Real Clouds", false}, {"Snow", false, {Count = 260}}, {"Lens Flare", false}}},
+		{"DBD Setup", {
+			{"DBD Movement", true, {Style = 2}}, {"Graphics", true, {Preset = 2, Intensity = 0.55}}, {"Sky Shaders", true, {Preset = 4}}, {"Ground Fog", true, {Density = 1.2}}, {"Smooth Picture", true},
+			{"Living Body", true}, {"Soft Shadows", true}, {"Compass", false}, {"Bright Night", false}, {"Halo", false, {Style = 1}}}},
+		{"Winter Setup", {
+			{"Snow", true, {Count = 420}}, {"Cold Breath", true}, {"Sky Shaders", true, {Preset = 12}}, {"Graphics", true, {Preset = 5, Intensity = 0.35}}, {"DBD Movement", true}, {"Smooth Picture", true},
+			{"Halo", true, {Style = 1}}, {"Living Lamps", true}, {"New Year Timer", false}, {"Santa Sleigh", false}, {"Campfire", false}}},
+		{"Movie Setup", {
+			{"Smooth Picture", true}, {"Living Body", true}, {"Graphics", true, {Preset = 8, Intensity = 0.5}}, {"Soft Shadows", true}, {"DBD Movement", true, {Style = 3}}, {"Auto Focus", true},
+			{"God Rays", true}, {"Sky Shaders", false, {Preset = 2}}, {"Idle Cinema", false}}},
+		{"Night Setup", {
+			{"Sky Shaders", true, {Preset = 18}}, {"Bright Night", true}, {"Living Lamps", true}, {"Graphics", true, {Preset = 5, Intensity = 0.4}}, {"Smooth Picture", true}, {"DBD Movement", true},
+			{"Halo", true, {Style = 1}}, {"Sky Lanterns", false}, {"Air Dust", false}, {"Snow", WINTER, {Count = 260}}}},
+		{"Max FPS Setup", {
+			{"FPS Boost", true}, {"Auto Optimizer", true}, {"Smart Effects", true}, {"Fast Lighting", true}, {"Light Meshes", true}, {"No Grass", true}, {"Physics Saver", true}, {"AFK Saver", true},
+			{"No Blur", true}, {"DBD Movement", false}, {"Halo", false, {Style = 1}}}},
+	}
+	local kept, mods, busy = {}, {}, false
+	local function find(name)
+		for _, m in ipairs(AV.modules) do
+			if m.name == name then
+				return m
+			end
+		end
+		return nil
+	end
+	-- привести игру к выбранному сетапу. set = nil: вернуть всё, как было
+	local function sync(set, mod)
+		if busy then
+			return 0
+		end
+		busy = true
+		local want, n = {}, 0
+		for _, q in ipairs(set or {}) do
+			local m = find(q[1])
+			if m and mod.v[q[1]] then
+				want[m] = q[3] or {}
+				n += 1
+			end
+		end
+		for m, q in pairs(kept) do
+			if not want[m] then
+				m.auto = nil
+				if not q.on then
+					pcall(setEnabled, m, false)
+				end
+				for k, v in pairs(q.v) do
+					if m.v[k] ~= v then
+						pcall(m.changed, k, v)
+					end
+				end
+				kept[m] = nil
+			end
+		end
+		for m, vals in pairs(want) do
+			kept[m] = kept[m] or {on = m.enabled, v = {}}
+			for k, v in pairs(vals) do
+				if kept[m].v[k] == nil then
+					kept[m].v[k] = m.v[k]
+				end
+				if m.v[k] ~= v then
+					pcall(m.changed, k, v)
+				end
+			end
+			if not m.enabled then
+				m.auto = true -- включил сетап, а не ты: в твой конфиг не попадёт
+				pcall(setEnabled, m, true)
+			end
+		end
+		busy = false
+		return n
+	end
+	for i, s in ipairs(SETS) do
+		local name, parts = s[1], s[2]
+		local mod
+		local settings = {
+			{type = "button", name = "Keep Everything", fn = function()
+				if not mod.live then
+					return AV.toast(T("Сначала включи сетап", "Turn the setup on first"))
+				end
+				-- функции становятся твоими: сетап можно выключить, а они останутся и попадут в конфиг
+				for m in pairs(kept) do
+					m.auto = nil
+				end
+				kept = {}
+				setEnabled(mod, false)
+				AV.toast(T("Готово, теперь эти функции твои", "Done, these functions are yours now"))
+			end},
+		}
+		for _, q in ipairs(parts) do
+			settings[#settings + 1] = {type = "toggle", name = q[1], default = q[2]}
+		end
+		mod = Module({
+			name = name,
+			cat = "Auto",
+			settings = settings,
+			onToggle = function(on)
+				if on then
+					-- сетап всегда один: прошлый уступает место
+					for _, m in ipairs(mods) do
+						if m ~= mod and m.enabled then
+							m.swap = true
+							setEnabled(m, false)
+							m.swap = nil
+						end
+					end
+					local n = sync(parts, mod)
+					AV.toast(T("Сетап собран, функций: ", "Setup is ready, functions: ") .. n)
+				elseif not mod.swap then
+					sync(nil, mod)
+				end
+			end,
+			onChange = function()
+				if mod.live then
+					sync(parts, mod)
+				end
+			end,
+		})
+		mods[i] = mod
+	end
+	AV.autoSets = mods
+	-- один раз подсказываем новичку, что есть вкладка Авто
+	task.delay(26, function()
+		if AV.gone or not AV.fs.ok or AV.fs.read("auto_tip.txt") then
+			return
+		end
+		AV.fs.write("auto_tip.txt", "1")
+		AV.toast(T("Не хочешь долго настраивать? Открой вкладку «Авто»", "Don't want to set things up? Open the Auto tab"))
+	end)
 end
 end)
 
