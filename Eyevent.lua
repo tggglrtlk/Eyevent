@@ -26086,6 +26086,56 @@ do
 		end
 	end
 
+	-- настоящие разряды: рождаются на теле, бьют в землю и по воздуху вокруг, каждый миг новые
+	function A.zaps(rate, col, wide)
+		local wait = 0
+		table.insert(A.acts, function(_, cf, dt)
+			wait -= dt
+			if wait > 0 or not AV.vol then
+				return
+			end
+			wait = rnd(0.5, 1.5) / rate * (perf.low and 2 or 1)
+			local a, z = rnd(0, TAU), A.size
+			local out = V3(math.cos(a), 0, math.sin(a))
+			local from = V3(cf.X, cf.Y, cf.Z) + out * rnd(0.5, 0.9) + V3(0, rnd(-1, 1.6), 0) * z
+			local to
+			if math.random() < 0.55 then
+				to = V3(cf.X, cf.Y + A.foot + 0.1, cf.Z) + out * rnd(1.6, 4) * z * A.air
+			else
+				local b = a + rnd(0.6, 1.6)
+				to = V3(cf.X, cf.Y + rnd(-2, 2.6) * z, cf.Z) + V3(math.cos(b), 0, math.sin(b)) * rnd(1, 2.4) * z * A.air
+			end
+			AV.vol.zap(A.folder, from, to, col, {time = rnd(0.14, 0.4), wide = (wide or 0.6) * z, forks = math.random(0, 2), jag = 0.17})
+			A.flash = math.max(A.flash, rnd(0.3, 0.8))
+		end)
+	end
+	-- объёмное пламя кольцом у ног
+	function A.fire(rad, tall, tint, cold, n)
+		local ring
+		table.insert(A.acts, function(t, cf)
+			if not ring and AV.vol then
+				ring = AV.vol.fireRing(A.folder, n or 10, cold)
+			end
+			if ring then
+				ring(V3(cf.X, cf.Y + A.foot + 0.05, cf.Z), rad * A.size * A.air, tall * A.size * (1 + 0.08 * math.sin(t * 5)), t, 1, tint)
+			end
+		end)
+	end
+	-- мороз ползёт по земле: друзы вырастают там, где ты стоишь или прошёл, и осыпаются за спиной
+	function A.frost(rate)
+		local wait = 0
+		table.insert(A.acts, function(_, cf, dt)
+			wait -= dt
+			if wait > 0 or not AV.vol then
+				return
+			end
+			wait = rnd(0.7, 1.3) / rate * (perf.low and 2 or 1)
+			local a = rnd(0, TAU)
+			local out = V3(math.cos(a), 0, math.sin(a))
+			AV.vol.ice(A.folder, V3(cf.X, cf.Y + A.foot, cf.Z) + out * rnd(1.5, 2.9) * A.size * A.air, V3(0, 1, 0) + out * rnd(0.1, 0.5), rnd(1.1, 2.7) * A.size, rnd(1.7, 2.6), nil, 0)
+		end)
+	end
+
 	-- магический круг под ногами
 	function A.circle(r, col, glyphs, polys, speed)
 		local D = r * 2 * A.size
@@ -26528,26 +26578,20 @@ do
 		{"Cursed Flame", RGB(60, 110, 255), function(c)
 			flames(c, RGB(110, 20, 160), 120)
 			A.emit({where = A.floor, n = 40, life = {0.4, 0.8}, speed = {7, 13}, size = {0, 0.9, 0.4, 1.3, 1, 0.1}, col = cs(0, c:Lerp(WHITE, 0.5), 0.4, c:Lerp(RGB(120, 240, 255), 0.45), 1, c), bright = 1.2, tex = FIRE, up = 7, spread = 5, alpha = {0, 0.6, 0.3, 0.3, 1, 1}})
-			A.bolts(3, RGB(255, 40, 90))
+			A.fire(2.25, 3, WHITE, true, 12)
+			A.zaps(3, RGB(150, 70, 255), 0.45)
 			sparks(c:Lerp(RGB(120, 240, 255), 0.4), 18, 7)
 		end},
 		{"Lightning", RGB(110, 170, 255), function(c)
-			A.bolts(11, c)
+			A.zaps(13, c, 0.7)
 			A.waves(1, c, 1.8)
 			sparks(c, 24, 1)
 			halo(c)
 		end},
 		{"Frost", RGB(150, 225, 255), function(c)
 			fog(c:Lerp(WHITE, 0.5), 12)
-			A.fly(7, function()
-				local s = rnd(0.7, 1.3) * A.size
-				return {{solid(A.folder, "wedge", V3(0.22, 1, 0.3) * s, c, S.Glass, 0.2, 0.3), CF(0, 0, 0.15 * s)}, {solid(A.folder, "wedge", V3(0.22, 1, 0.3) * s, c, S.Glass, 0.2, 0.3), CFrame.Angles(0, math.pi, 0) * CF(0, 0, 0.15 * s)}, {solid(A.folder, "wedge", V3(0.1, 0.8, 0.16) * s, WHITE, S.Neon), CF(0, 0, 0.08 * s)}}
-			end, function(i, t)
-				local a = i / 7 * TAU + t * 0.9
-				return CF(V3(math.cos(a) * 2.6, math.sin(t * 1.5 + i * 2) * 0.8 + 0.2, math.sin(a) * 2.6) * A.size) * CFrame.Angles(0.3, t + i, 0.2)
-			end)
+			A.frost(6)
 			A.emit({n = 30, life = {1.5, 3}, speed = {0.4, 1.2}, size = {0, 0, 0.2, 0.22, 1, 0}, col = cs(WHITE), spread = 180, up = -1})
-			A.circle(3, c, nil, 3, 0.25)
 		end},
 		{"Water", RGB(60, 170, 255), function(c)
 			A.ribbons({n = 3, r = 2, w = 0.75, speed = 1.9, turns = 0.9, col = c, col2 = c:Lerp(RGB(120, 255, 240), 0.6), kind = "water"})
@@ -31052,8 +31096,12 @@ do
 				local h = {limb = limb, p = p, items = {}, acts = {}, ems = {}}
 				def[3](p, col, h.items, folder, h.acts)
 				-- всё маленькое и помещается в ладони: рисунок тот же, а размеры вдвое меньше
-				local z = 0.68 * v.Size
-				wide = v.Size
+				-- у тела R6 рука - толстый брусок: огонёк под ним должен быть крупнее, иначе его не видно
+				local char_ = player.Character
+				local r6 = char_ and char_:FindFirstChild("Right Arm") ~= nil
+				local z = (r6 and 1.25 or 0.68) * v.Size
+				wide = (r6 and 1.7 or 1) * v.Size
+				h.r6, h.kind = r6, kind
 				local function less(s)
 					local out = {}
 					for n, k in ipairs(s.Keypoints) do
@@ -31071,7 +31119,7 @@ do
 					end
 				end
 				h.z = z
-				h.lamp = new("PointLight", {Color = col, Range = 5, Brightness = 0.5}, p)
+				h.lamp = new("PointLight", {Color = col, Range = r6 and 9 or 5, Brightness = r6 and 1.1 or 0.5}, p)
 				for _, e in ipairs(p:GetChildren()) do
 					if e:IsA("ParticleEmitter") then
 						table.insert(h.ems, {e, e.Rate})
@@ -31126,7 +31174,11 @@ do
 				power += (math.min(1, speedOf(root) / 20) - power) * ease(dt, 4)
 				for _, h in ipairs(hands) do
 					local at = kit.limbAt(h.limb)
-					if at and h.limb:sub(2) == "H" then
+					local arm = h.r6 and h.limb:sub(2) == "H" and root.Parent:FindFirstChild(h.limb == "RH" and "Right Arm" or "Left Arm")
+					if arm then
+						-- R6: под кулаком и чуть впереди, чтобы рука не закрывала
+						at = arm.CFrame * V3(0, -arm.Size.Y / 2 - 0.34 * h.z, -0.12)
+					elseif at and h.limb:sub(2) == "H" then
 						-- лежит на ладони: чуть внутрь к телу и ниже запястья
 						local side = V3(root.Position.X - at.X, 0, root.Position.Z - at.Z)
 						at += (side.Magnitude > 0.05 and side.Unit or Vector3.zero) * 0.1 + V3(0, -0.48, 0)
@@ -31138,6 +31190,19 @@ do
 					end
 					for _, f in ipairs(h.acts) do
 						f(dt)
+					end
+					if (h.kind == 3 or h.kind == 13) and at and AV.vol then
+						-- молния в кулаке: короткие разряды вокруг, а иногда дуга из руки в руку
+						h.zap = (h.zap or 0) - dt
+						if h.zap <= 0 then
+							h.zap = rnd(0.08, 0.3) * (perf.low and 2 or 1)
+							local col = h.lamp.Color
+							AV.vol.zap(folder, at, at + V3(rnd(-1, 1), rnd(-1, 0.7), rnd(-1, 1)).Unit * rnd(0.6, 1.3) * h.z, col, {time = rnd(0.1, 0.22), wide = 0.34 * h.z, forks = 0, jag = 0.2})
+							local mate = hands[1] ~= h and hands[1] or hands[2]
+							if mate and mate.p.CFrame.Y < 9000 and math.random() < 0.16 then
+								AV.vol.zap(folder, at, mate.p.Position, col, {time = rnd(0.2, 0.4), wide = 0.5 * h.z, forks = 2, jag = 0.16})
+							end
+						end
 					end
 					if tick > 0.15 then
 						for _, e in ipairs(h.ems) do
@@ -45734,13 +45799,18 @@ do
 				local c = K[1][i % #K[1] + 1]
 				local mat = K[2][i % #K[2] + 1]
 				local q = {a = i * 2.4 + rnd(-0.3, 0.3), r = (0.35 + 0.65 * (i / v.Count) ^ 0.7) * v.Radius * rnd(0.85, 1.15), h = rnd(0.1, 1) * v.Height, late = rnd(0, 0.9), ph = rnd(0, 9), sp = rnd(0.3, 0.8), ax = V3(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).Unit, z = z, p = {}, rel = {}}
-				-- камень сложен из трёх кусков под разными углами, поэтому он неровный
-				for j = 1, 3 do
-					local s = V3(rnd(0.7, 1.15), rnd(0.55, 1), rnd(0.7, 1.15)) * z * (j == 1 and 1 or 0.74)
-					q.p[j] = solid(folder, j == 1 and "box" or "wedge", s, c:Lerp(BLACK, rnd(0, 0.16)), mat, K[3], K[4])
-					q.p[j].CastShadow = big
-					q.rel[j] = j == 1 and CF() or CF(V3(rnd(-0.3, 0.3), rnd(-0.3, 0.3), rnd(-0.3, 0.3)) * z) * CFrame.Angles(rnd(0, 6), rnd(0, 6), rnd(0, 6))
+				-- камень - 64 кадра настоящего поворота, лёд и кристаллы тоже объёмные
+				q.p[1] = fxPart(folder, {Transparency = 1, Size = V3(0.2, 0.2, 0.2)})
+				q.rel[1] = CF()
+				local g = new("BillboardGui", {Size = UDim2.fromScale(z * 2.7, z * 2.7), LightInfluence = v.Kind == 1 and 1 or 0.45, Brightness = v.Kind == 1 and 1.15 or 1.5, MaxDistance = 400}, q.p[1])
+				local kind = ({i % 2 == 0 and "x_rock1" or "x_rock2", "x_eshard", "x_egem", i % 2 == 0 and "x_rock1" or "x_rock2"})[v.Kind]
+				local tint = ({c:Lerp(WHITE, 0.3), WHITE, c:Lerp(WHITE, 0.2), RGB(104, 84, 80)})[v.Kind]
+				if v.Kind >= 3 then
+					q.heat = skin(photo(g, nil, {Size = UDim2.fromScale(1.25, 1.25), ImageColor3 = v.Kind == 3 and c or RGB(255, 96, 24), ImageTransparency = 0.45}), "glow")
 				end
+				q.s = AV.vol.sheet(g, kind, {ImageColor3 = tint, Rotation = rnd(0, 360), ZIndex = 2, Size = UDim2.fromScale(v.Kind == 3 and 0.8 or 1, v.Kind == 3 and 0.8 or 1)})
+				q.n, q.turn = v.Kind == 2 and 1 or v.Kind == 3 and 16 or 64, rnd(5, 13) * (i % 2 == 0 and 1 or -1)
+				q.s.set(v.Kind == 2 and math.random(16) or 1)
 				if i % 3 == 0 then
 					local e = new("ParticleEmitter", {Rate = 7 * perf.lite(0.4), Lifetime = NR(0.5, 1.1), Speed = NR(0, 0.3), SpreadAngle = V2(180, 180), Acceleration = V3(0, -13, 0), Rotation = NR(0, 360), RotSpeed = NR(-120, 120), Size = ns(0, 0.09, 1, 0.03), Transparency = ns(0, 0, 0.8, 0.2, 1, 1), Color = cs(c), LightInfluence = v.Kind == 3 and 0 or 1, LightEmission = v.Kind == 3 and 0.8 or 0}, q.p[1])
 					pcall(function()
@@ -45788,9 +45858,10 @@ do
 								if q.cf then
 									local pos = q.cf.Position
 									local cf = CF(pos.X, math.max(y, pos.Y - 48 * t * t), pos.Z) * q.cf.Rotation
-									for j, p in ipairs(q.p) do
-										p.CFrame = cf * q.rel[j]
-										p.Transparency = math.max(p.Transparency, step(k, 0.6, 1))
+									q.p[1].CFrame = cf
+									q.s.l.ImageTransparency = step(k, 0.6, 1)
+									if q.heat then
+										q.heat.ImageTransparency = 0.45 + 0.55 * step(k, 0.5, 1)
 									end
 								end
 							end
@@ -45834,9 +45905,11 @@ do
 							list[#list + 1], cfs[#cfs + 1] = q.shade, CF(pos.X, low + 0.06, pos.Z)
 							q.dark.ImageTransparency = ground and clamp(0.45 + (pos.Y - low) * 0.05, 0.45, 1) or 1
 						end
-						for j, p in ipairs(q.p) do
-							list[#list + 1], cfs[#cfs + 1] = p, q.cf * q.rel[j]
+						list[#list + 1], cfs[#cfs + 1] = q.p[1], CF(pos)
+						if q.n > 1 then
+							q.s.set(math.floor(q.ph * 9 + t * q.turn * v.Speed * up) % q.n + 1)
 						end
+						q.s.l.Rotation += dt * q.turn * 0.8 * v.Speed * up
 					end
 					workspace:BulkMoveTo(list, cfs, Enum.BulkMoveMode.FireCFrameChanged)
 				end, true)
