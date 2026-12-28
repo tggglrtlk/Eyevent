@@ -19542,39 +19542,112 @@ end
 --   Model     - имя модели, которую ты сам положил в ReplicatedStorage
 local SkinMod
 do
-	local skin = {ticket = 0, home = {}, motors = {}, hide = {}, ghostParts = {}, decalOrig = {}, offset = CF(), acc = 0, t = 0, conn = nil, origDesc = nil}
+	local skin = {ticket = 0, hide = {}, ghostParts = {}, decalOrig = {}, offset = CF(), acc = 0, t = 0, conn = nil, origDesc = nil}
 	local C_OK, C_WAIT, C_ERR = RGB(120, 230, 150), RGB(255, 220, 120), RGB(255, 120, 120)
 
 	local function status(str, color)
 		SkinMod.setStatus("Output", str, color or AV.ACCENT)
 	end
-	-- сустав старого (Motor6D) или нового (AnimationConstraint) персонажа
-	local function isJoint(d)
-		return (d:IsA("Motor6D") or d:IsA("AnimationConstraint")) and not d:FindFirstAncestorOfClass("Accessory") and not d:FindFirstAncestorOfClass("Tool")
+
+	-- КОПИЯ БЕЗ ФИЗИКИ. Раньше у копии убирался Humanoid: без него пропадали одежда и формы тела, оставались голые кубики,
+	-- а новые физические суставы Roblox болтались и трясли весь скин. Теперь Humanoid остаётся (он только рисует одежду),
+	-- а каждая часть копии стоит ровно там, где сейчас такая же часть настоящего тела. Трястись там больше нечему
+	local LIMBS = {
+		R6 = {"Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg"},
+		R15 = {"LowerTorso", "UpperTorso", "Head", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
+			"LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"},
+	}
+	-- кто к кому приделан: суставы, сварка, новые шарниры. Считаем по самим креплениям, а не по тому, где детали лежат сейчас
+	local function links(m)
+		local out = {}
+		for _, d in ipairs(m:GetDescendants()) do
+			if d:IsA("JointInstance") then
+				if d.Part0 and d.Part1 then
+					out[#out + 1] = {a = d.Part0, b = d.Part1, c0 = d.C0, c1 = d.C1, j = d, motor = d:IsA("Motor6D")}
+				end
+			elseif d:IsA("AnimationConstraint") then
+				local a, b = d.Attachment0, d.Attachment1
+				if a and b and a.Parent and b.Parent then
+					out[#out + 1] = {a = a.Parent, b = b.Parent, c0 = a.CFrame, c1 = b.CFrame, j = d, motor = true}
+				end
+			elseif d:IsA("WeldConstraint") and d.Part0 and d.Part1 then
+				out[#out + 1] = {a = d.Part0, b = d.Part1, c0 = d.Part0.CFrame:ToObjectSpace(d.Part1.CFrame), c1 = CF(), j = d}
+			end
+		end
+		return out
+	end
+	-- спокойная поза: место каждой детали относительно корня
+	local function restOf(root, list)
+		local at = {[root] = CF()}
+		for _ = 1, 24 do
+			local more = false
+			for _, q in ipairs(list) do
+				if at[q.a] and not at[q.b] then
+					at[q.b], more = at[q.a] * q.c0 * q.c1:Inverse(), true
+				elseif at[q.b] and not at[q.a] then
+					at[q.a], more = at[q.b] * q.c1 * q.c0:Inverse(), true
+				end
+			end
+			if not more then
+				break
+			end
+		end
+		return at
+	end
+	-- игра может прятать настоящее тело и показывать другое внутри него: берём то, которое видно
+	local function visibleRig(char)
+		local function torso(m)
+			local q = m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso")
+			return q and q:IsA("BasePart") and q or nil
+		end
+		if torso(char) then
+			return char
+		end
+		for _, d in ipairs(char:GetDescendants()) do
+			if d:IsA("Model") and torso(d) then
+				return d
+			end
+		end
+		return char
 	end
 
+	-- части настоящего тела, за которыми идёт копия. Обновляем пару раз в секунду: игра может переодеть персонажа
 	local function skinCollectReal()
-		skin.motors, skin.hide = {}, {}
+		skin.hide = {}
 		local char = player.Character
 		if not char or not AV.skinGhost then
 			return
 		end
-		local gm = {}
-		for _, d in ipairs(AV.skinGhost:GetDescendants()) do
-			if isJoint(d) then
-				gm[d.Name] = d
+		local rig = visibleRig(char)
+		skin.real = {}
+		for _, n in ipairs(LIMBS[skin.kind] or {}) do
+			local q = rig:FindFirstChild(n)
+			skin.real[n] = q and q:IsA("BasePart") and q or nil
+		end
+		if skin.rig ~= rig then
+			-- у некоторых игр части тела собраны повёрнутыми на 90 или 180 градусов: считаем поворот в спокойной позе и вычитаем его
+			skin.rig, skin.turn, skin.low = rig, {}, nil
+			local root = rootOf()
+			local at = root and restOf(root, links(char)) or {}
+			for n, q in pairs(skin.real) do
+				local r = at[q] and at[q].Rotation
+				if r and (r.RightVector.X < 0.7 or r.UpVector.Y < 0.7) then
+					local x, y = r.RightVector, r.UpVector
+					local function snap(v)
+						local a, b, c = math.abs(v.X), math.abs(v.Y), math.abs(v.Z)
+						return a > b and a > c and V3(math.sign(v.X), 0, 0) or b > c and V3(0, math.sign(v.Y), 0) or V3(0, 0, math.sign(v.Z))
+					end
+					x, y = snap(x), snap(y)
+					if math.abs(x:Dot(y)) < 0.5 then
+						skin.turn[n] = CFrame.fromMatrix(Vector3.zero, x, y):Inverse()
+					end
+				end
 			end
+			local hips = skin.real.LowerTorso
+			skin.low = hips and at[hips] and at[hips].Position or nil
 		end
 		for _, d in ipairs(char:GetDescendants()) do
-			if isJoint(d) and gm[d.Name] then
-				local g = gm[d.Name]
-				local old = skin.home[d]
-				if not old then
-					old = d:IsA("Motor6D") and g:IsA("Motor6D") and {d.C0, g.C0} or {}
-					skin.home[d] = old
-				end
-				table.insert(skin.motors, {real = d, ghost = g, c0 = old[1], g0 = old[2]})
-			elseif d:IsA("BasePart") and not d:FindFirstAncestorOfClass("Tool") then
+			if d:IsA("BasePart") and not d:FindFirstAncestorOfClass("Tool") then
 				table.insert(skin.hide, d)
 			elseif d:IsA("Decal") and not d:FindFirstAncestorOfClass("Tool") then
 				if skin.decalOrig[d] == nil then
@@ -19604,7 +19677,84 @@ do
 				d.Transparency = o
 			end
 		end
-		skin.hide, skin.motors, skin.ghostParts, skin.decalOrig, skin.home = {}, {}, {}, {}, {}
+		skin.hide, skin.ghostParts, skin.decalOrig, skin.real, skin.rig, skin.kind = {}, {}, {}, {}, nil, nil
+		skin.list, skin.cfs, skin.own, skin.joints = nil, nil, nil, nil
+	end
+
+	-- разбирает модель: у R6 каждая деталь закреплена и едет за своей частью тела, у R15 суставы двигаем сами
+	local function assemble(model, groot)
+		local list = links(model)
+		local rest = restOf(groot, list)
+		for kind, names in pairs(LIMBS) do
+			local n = 0
+			for _, name in ipairs(names) do
+				local q = model:FindFirstChild(name)
+				n += q and q:IsA("BasePart") and 1 or 0
+			end
+			if n == #names then
+				skin.kind = kind
+			end
+		end
+		if not skin.kind then
+			return false
+		end
+		if skin.kind == "R6" then
+			local owner = {}
+			for _, name in ipairs(LIMBS.R6) do
+				owner[model:FindFirstChild(name)] = name
+			end
+			for _ = 1, 24 do
+				local more = false
+				for _, q in ipairs(list) do
+					if owner[q.a] and not owner[q.b] and q.b ~= groot then
+						owner[q.b], more = owner[q.a], true
+					elseif owner[q.b] and not owner[q.a] and q.a ~= groot then
+						owner[q.a], more = owner[q.b], true
+					end
+				end
+				if not more then
+					break
+				end
+			end
+			skin.list, skin.cfs, skin.own = {}, {}, {}
+			for _, d in ipairs(model:GetDescendants()) do
+				if d:IsA("BasePart") then
+					local n = owner[d]
+					local at = rest[d] or groot.CFrame:ToObjectSpace(d.CFrame)
+					local home = n and rest[model:FindFirstChild(n)] or CF()
+					skin.list[#skin.list + 1] = d
+					skin.own[#skin.own + 1] = {n = n, rel = home:ToObjectSpace(at), rest = home}
+					d.Anchored = true
+				end
+			end
+			for _, q in ipairs(list) do
+				q.j:Destroy()
+			end
+		else
+			skin.joints = {}
+			local names = {}
+			for _, n in ipairs(LIMBS.R15) do
+				names[n] = true
+			end
+			for _, q in ipairs(list) do
+				if q.motor and names[q.b.Name] and q.b.Parent == model then
+					local j = q.j
+					if not j:IsA("Motor6D") then
+						-- новый физический сустав меняем на обычный: он держит крепко и не качается
+						j = new("Motor6D", {Name = q.j.Name, Part0 = q.a, Part1 = q.b, C0 = q.c0, C1 = q.c1}, q.b)
+						q.j:Destroy()
+					end
+					skin.joints[#skin.joints + 1] = {j = j, a = q.a.Name, b = q.b.Name, c0 = q.c0, back = q.c0.Rotation:Inverse(), c1 = q.c1.Rotation, root = q.a == groot}
+				end
+			end
+			groot.Anchored = true
+		end
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("Constraint") or d:IsA("NoCollisionConstraint") then
+				d:Destroy()
+			end
+		end
+		return true
 	end
 
 	local function skinStep(dt)
@@ -19618,16 +19768,37 @@ do
 			skinCollectReal()
 		end
 		local cf = root.CFrame * skin.offset
-		if skin.rigged then
-			for _, p in ipairs(skin.motors) do
-				p.ghost.Transform = p.real.Transform
-				-- наклоны корпуса, приседы и часть эмоций игры делают через C0: повторяем их поворот на копии
-				if p.c0 then
-					local turn = p.c0:ToObjectSpace(p.real.C0)
-					if turn ~= p.turn then
-						p.turn = turn
-						p.ghost.C0 = p.g0 * turn
+		local function limb(n)
+			local q = skin.real[n]
+			if q and q.Parent then
+				local at = q.CFrame
+				return skin.turn[n] and at * skin.turn[n] or at
+			end
+			return nil
+		end
+		if skin.list then
+			local spot = {}
+			for i, q in ipairs(skin.own) do
+				if not q.n then
+					skin.cfs[i] = cf * q.rel
+				else
+					local at = spot[q.n]
+					if not at then
+						at = limb(q.n) or cf * q.rest
+						spot[q.n] = at
 					end
+					skin.cfs[i] = at * q.rel
+				end
+			end
+			workspace:BulkMoveTo(skin.list, skin.cfs, Enum.BulkMoveMode.FireCFrameChanged)
+		elseif skin.joints then
+			for _, q in ipairs(skin.joints) do
+				local a, b = q.root and root.CFrame or limb(q.a), limb(q.b)
+				if a and b then
+					local rel = a:ToObjectSpace(b)
+					local move = q.root and skin.low and rel.Position - skin.low or nil
+					local turn = q.back * rel.Rotation * q.c1
+					q.j.C0 = q.c0 * (move and move.Magnitude < 12 and CF(q.back * move) * turn or turn)
 				end
 			end
 			g.PrimaryPart.CFrame = cf
@@ -19733,7 +19904,7 @@ do
 
 			skinDestroyGhost()
 			model.Name = "AreVisualsGhost"
-			local biggest, joints = nil, 0
+			local biggest = nil
 			for _, d in ipairs(model:GetDescendants()) do
 				if d:IsA("BasePart") then
 					d.CanCollide = false
@@ -19744,8 +19915,6 @@ do
 						biggest = d
 					end
 					table.insert(skin.ghostParts, d)
-				elseif isJoint(d) then
-					joints += 1
 				end
 			end
 			pcall(function()
@@ -19760,23 +19929,51 @@ do
 				return
 			end
 			model.PrimaryPart = groot
-			skin.rigged = joints >= 3
 			local gh = model:FindFirstChildOfClass("Humanoid")
 			local root = rootOf()
-			if skin.rigged and root and gh then
-				skin.offset = CF(0, (gh.HipHeight + groot.Size.Y / 2) - (hum.HipHeight + root.Size.Y / 2), 0)
-			elseif root then
-				local box, size = model:GetBoundingBox()
-				skin.offset = CF(0, footY(root) + size.Y / 2, 0) * box:ToObjectSpace(model:GetPivot())
-			end
-			for _, d in ipairs(model:GetDescendants()) do
-				if d:IsA("Humanoid") or d:IsA("Animator") or d:IsA("BaseScript") then
-					d:Destroy()
-				elseif d:IsA("BasePart") and not skin.rigged then
-					d.Anchored = true
+			-- тело выше или ниже обычного (у убийц такое часто): копию делаем того же роста
+			local mine = visibleRig(player.Character or model)
+			local torso, other = mine:FindFirstChild("Torso"), model:FindFirstChild("Torso")
+			if torso and other and torso:IsA("BasePart") and other:IsA("BasePart") then
+				local k = torso.Size.Y / math.max(0.1, other.Size.Y)
+				if math.abs(k - 1) > 0.06 and k > 0.3 and k < 6 then
+					pcall(function()
+						model:ScaleTo(k)
+					end)
 				end
 			end
-			groot.Anchored = true
+			for _, d in ipairs(model:GetDescendants()) do
+				if d:IsA("Animator") or d:IsA("LuaSourceContainer") or d:IsA("ForceField") then
+					d:Destroy()
+				end
+			end
+			if gh then
+				-- Humanoid тут нужен только ради рубашки, штанов и формы тела: ходить и падать он не должен
+				for k, v in pairs({EvaluateStateMachine = false, RequiresNeck = false, BreakJointsOnDeath = false, AutoRotate = false, PlatformStand = true,
+					DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None, HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff}) do
+					pcall(function()
+						gh[k] = v
+					end)
+				end
+			end
+			local ok, rigged = pcall(assemble, model, groot)
+			if not ok then
+				warn("Eyevent skin: " .. tostring(rigged))
+			end
+			if ok and rigged and root and gh then
+				skin.offset = skin.kind == "R15" and CF(0, (gh.HipHeight + groot.Size.Y / 2) - (hum.HipHeight + root.Size.Y / 2), 0) or CF()
+			else
+				skin.kind, skin.list, skin.joints = nil, nil, nil
+				for _, d in ipairs(model:GetDescendants()) do
+					if d:IsA("BasePart") then
+						d.Anchored = true
+					end
+				end
+				if root then
+					local box, size = model:GetBoundingBox()
+					skin.offset = CF(0, footY(root) + size.Y / 2, 0) * box:ToObjectSpace(model:GetPivot())
+				end
+			end
 			model.Parent = workspace
 			AV.skinGhost = model
 			skinCollectReal()
