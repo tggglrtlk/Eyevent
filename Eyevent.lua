@@ -19565,10 +19565,10 @@ do
 				if d.Part0 and d.Part1 then
 					out[#out + 1] = {a = d.Part0, b = d.Part1, c0 = d.C0, c1 = d.C1, j = d, motor = d:IsA("Motor6D")}
 				end
-			elseif d:IsA("AnimationConstraint") then
+			elseif d:IsA("AnimationConstraint") or d:IsA("RigidConstraint") then
 				local a, b = d.Attachment0, d.Attachment1
 				if a and b and a.Parent and b.Parent then
-					out[#out + 1] = {a = a.Parent, b = b.Parent, c0 = a.CFrame, c1 = b.CFrame, j = d, motor = true}
+					out[#out + 1] = {a = a.Parent, b = b.Parent, c0 = a.CFrame, c1 = b.CFrame, j = d, motor = d:IsA("AnimationConstraint")}
 				end
 			elseif d:IsA("WeldConstraint") and d.Part0 and d.Part1 then
 				out[#out + 1] = {a = d.Part0, b = d.Part1, c0 = d.Part0.CFrame:ToObjectSpace(d.Part1.CFrame), c1 = CF(), j = d}
@@ -19750,7 +19750,7 @@ do
 			groot.Anchored = true
 		end
 		for _, d in ipairs(model:GetDescendants()) do
-			if d:IsA("Constraint") or d:IsA("NoCollisionConstraint") then
+			if d:IsA("Constraint") and not d:IsA("RigidConstraint") or d:IsA("NoCollisionConstraint") then
 				d:Destroy()
 			end
 		end
