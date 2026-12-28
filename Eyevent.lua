@@ -47864,6 +47864,123 @@ do
 			end
 			return nil
 		end
+		-- ПРОЁМ. Окно часто - просто невидимый кубик рядом с дырой, поэтому ищем саму дыру: сетка лучей сквозь стену,
+		-- по целым местам узнаём, где стена и какой она толщины, а из середины дыры меряем до краёв
+		local function through(e, n, a, b)
+			local nx, ax = V3(n[1].X, 0, n[1].Z), V3(a[1].X, 0, a[1].Z)
+			if nx.Magnitude < 0.8 or ax.Magnitude < 0.8 then
+				return nil -- люк в полу или наклонная крыша
+			end
+			nx = nx.Unit
+			ax = V3(-nx.Z, 0, nx.X)
+			local up, at = V3(0, 1, 0), e.cf.Position
+			local W, H, D = math.min(a[2], 12) + 4, math.min(b[2], 10) + 4, math.min(n[2] / 2, 2.5) + 1.8
+			local wall, start, near = {}, nil, 1e9
+			local N = 10
+			for i = 0, N do
+				for j = 0, N do
+					local o = ax * ((i / N - 0.5) * W) + up * ((j / N - 0.5) * H)
+					local p = at + o
+					local h1 = cast(p + nx * D, p - nx * D)
+					if not h1 then
+						local far = o.Magnitude
+						-- вокруг точки тоже должно быть пусто, щель между досками не считается
+						if far < near and math.abs(o.Y) < b[2] / 2 + 0.6 and math.abs(o:Dot(ax)) < a[2] / 2 + 0.6
+							and not cast(p + ax * 0.45 + nx * D, p + ax * 0.45 - nx * D) and not cast(p - ax * 0.45 + nx * D, p - ax * 0.45 - nx * D) then
+							start, near = p, far
+						end
+					else
+						local h2 = cast(p - nx * D, p + nx * D)
+						if h2 then
+							local f, k = (h1.Position - at):Dot(nx), (h2.Position - at):Dot(nx)
+							if f - k > 0.04 and f - k < 5 then
+								wall[#wall + 1] = {p = p, f = f, k = k}
+							end
+						end
+					end
+				end
+			end
+			if not start or #wall < 3 then
+				return nil
+			end
+			table.sort(wall, function(x, y)
+				return (x.p - start).Magnitude < (y.p - start).Magnitude
+			end)
+			-- дерево или ящик за стеной не должны сделать её толще: берём то, что встречается чаще
+			local f, k, some = -1e9, 1e9, {}
+			for i = 1, math.min(#wall, 13) do
+				some[i] = wall[i]
+			end
+			table.sort(some, function(x, y)
+				return x.f - x.k < y.f - y.k
+			end)
+			local typ = some[math.ceil(#some / 2)]
+			local thin, mid = typ.f - typ.k, (typ.f + typ.k) / 2
+			for _, q in ipairs(some) do
+				if math.abs((q.f + q.k) / 2 - mid) < 0.8 and q.f - q.k < thin * 1.4 + 0.5 then
+					f, k = math.max(f, q.f), math.min(k, q.k)
+				end
+			end
+			-- середина дыры внутри стены
+			local c = start - nx * (start - at):Dot(nx) + nx * ((f + k) / 2)
+			local function side(from, dir, most)
+				local g = cast(from, from + dir * most)
+				return g and (g.Position - from).Magnitude or most, g ~= nil
+			end
+			local l, r, t_, d_
+			local got = {}
+			for _ = 1, 2 do
+				l, got[1] = side(c, -ax, 7)
+				r, got[2] = side(c, ax, 7)
+				if got[1] and got[2] then
+					c += ax * ((r - l) / 2)
+				end
+				t_, got[3] = side(c, up, 6)
+				d_, got[4] = side(c, -up, 6)
+				if got[3] and got[4] then
+					c += up * ((t_ - d_) / 2)
+				end
+			end
+			-- края, которых нет (низкая стенка без верха), берём по самому предмету
+			l, r = side(c, -ax, 7), side(c, ax, 7)
+			t_, d_ = side(c, up, 6), side(c, -up, 6)
+			local mx, my = (at - c):Dot(ax), (at - c).Y
+			if not got[1] then
+				l = math.max(0.8, a[2] / 2 - mx)
+			end
+			if not got[2] then
+				r = math.max(0.8, a[2] / 2 + mx)
+			end
+			if not got[3] then
+				t_ = math.max(0.8, b[2] / 2 + my)
+			end
+			if not got[4] then
+				d_ = math.max(0.8, b[2] / 2 - my)
+			end
+			local w, high = l + r, t_ + d_
+			if w < 1.1 or high < 1.1 or w > 14 or high > 12 then
+				return nil
+			end
+			return {c = c + ax * ((r - l) / 2) + up * ((t_ - d_) / 2), w = w, h = high, n = nx, a = ax, thick = f - k, got = got}
+		end
+		-- у ровного кубика не понять, какой стороной он к стене: пробуем обе и берём ту, где стена тоньше
+		local function opening(e)
+			local cf, size, best = e.cf, e.size, nil
+			local ax = {{cf.RightVector, size.X}, {cf.UpVector, size.Y}, {cf.LookVector, size.Z}}
+			table.sort(ax, function(x, y)
+				return math.abs(x[1].Y) < math.abs(y[1].Y)
+			end)
+			local x, y, up = ax[1], ax[2], ax[3]
+			for _, q in ipairs({{x, y}, {y, x}}) do
+				if q[1][2] <= q[2][2] * 1.5 + 0.6 then
+					local w = through(e, q[1], q[2], up)
+					if w and (not best or w.thick < best.thick) then
+						best = w
+					end
+				end
+			end
+			return best
+		end
 		-- форма и место: настоящая палета стоит, а не лежит в штабеле, а в окно можно пролезть
 		local function shape(e)
 			local cf, size = e.cf, e.size
@@ -47874,9 +47991,11 @@ do
 				s += h >= 2.1 and 1.5 or h < 1.3 and -3 or 0
 			elseif e.kind == 2 then
 				s += n[2] <= 0.6 * math.max(a[2], b[2]) + 0.6 and 0.5 or -1
-				local side = n[1] * math.max(2.6, n[2] / 2 + 1.6)
+				e.hole = opening(e)
+				local side = e.hole and e.hole.n * (e.hole.thick / 2 + 1.2) or n[1] * math.max(2.6, n[2] / 2 + 1.6)
+				local mid, half = e.hole and e.hole.c or cf.Position, e.hole and e.hole.h / 2 or h / 2
 				-- сквозь середину проёма
-				local hit = cast(cf.Position + side, cf.Position - side) or cast(cf.Position - side, cf.Position + side)
+				local hit = not e.hole and (cast(mid + side, mid - side) or cast(mid - side, mid + side))
 				if hit and (hit.Instance.CanCollide or hit.Instance.Material == S.Glass) then
 					s -= 3.5
 				else
@@ -47885,10 +48004,10 @@ do
 				-- высоко от пола с обеих сторон - это просто окно дома
 				local low = 99
 				for _, q in ipairs({side, -side}) do
-					local from = cf.Position + q
-					local g = cast(from, from - V3(0, h / 2 + 24, 0), {e.d})
+					local from = mid + q
+					local g = cast(from, from - V3(0, half + 24, 0), {e.d})
 					if g then
-						low = math.min(low, from.Y - h / 2 - g.Position.Y)
+						low = math.min(low, from.Y - half - g.Position.Y)
 					end
 				end
 				s += low <= 5.6 and 1 or low < 99 and -4 or 0
@@ -47959,8 +48078,9 @@ do
 				elseif not e.sum then
 					e.proof = proof(d)
 					e.shape = e.kind == 0 and 0 or shape(e)
-					n += 1
-					if n % 40 == 0 then
+					n += e.kind == 2 and 8 or 1
+					if n >= 40 then
+						n = 0
 						task.wait()
 						if my ~= round then
 							return
@@ -47997,7 +48117,7 @@ do
 					ok = true
 				else
 					-- если на карте есть такие, что ими точно пользуются, то похожие без единого следа - декор
-					ok = e.sum >= 3.5 and ((best[e.kind] or 0) < 3 or twins[e.sig] >= 1.5)
+					ok = e.sum >= 3.5 and ((best[e.kind] or 0) < 3 or twins[e.sig] >= 1.5 or e.hole ~= nil) -- дыра в стене у пола сама себя доказывает
 					-- упавшая палета лежит, но она та же самая
 					ok = ok or e.kind == 1 and e.was == true
 				end
@@ -48091,6 +48211,10 @@ do
 		local SPOTS = {V3(), V3(0, 0.42, 0), V3(0.42, 0, 0), V3(-0.42, 0, 0), V3(0, 0, 0.42), V3(0, 0, -0.42), V3(0, -0.36, 0)}
 		local function seen(e, cam)
 			local cf, size = e.cf, e.size
+			if e.hole then
+				local q = e.hole
+				cf, size = CFrame.lookAt(q.c, q.c + q.n), V3(q.w, q.h, q.thick)
+			end
 			local eye = cam.CFrame.Position
 			local far = (cf.Position - eye).Magnitude
 			if far > OutMod.v.Distance or size.Magnitude > 90 then
@@ -48116,20 +48240,16 @@ do
 
 		-- ===== КАК ВЫГЛЯДИТ: тонкая обводка, мягкий свет на полу, у окна светится рама, подпись в аккуратной плашке
 		local function make()
-			local u = {k = 0, flash = 0, pins = {}, edge = {}}
+			local u = {k = 0, flash = 0, bars = {}}
 			u.hub = fxPart(folder, {Transparency = 1, Size = V3(0.1, 0.1, 0.1)})
 			u.h = new("Highlight", {DepthMode = Enum.HighlightDepthMode.Occluded, FillTransparency = 1, OutlineTransparency = 1, Enabled = false}, folder)
 			u.pad = fxPart(folder, {Transparency = 1, Size = V3(4, 0.05, 4)})
 			u.sg = new("SurfaceGui", {Face = Enum.NormalId.Top, CanvasSize = V2(128, 128), LightInfluence = 0, Brightness = 1.6, MaxDistance = 160, Enabled = false}, u.pad)
 			u.glow = skin(photo(u.sg, nil, {Size = UDim2.fromScale(1.4, 1.4), Position = UDim2.fromScale(0.5, 0.5), ImageTransparency = 1}), "glow")
+			-- рама для окна: четыре планки по краям проёма. Обводится она так же, как палета
+			u.trim = new("Model", {Name = "Trim"}, folder)
 			for i = 1, 4 do
-				u.pins[i] = new("Attachment", {}, u.hub)
-			end
-			for i = 1, 4 do
-				local a, b = u.pins[i], u.pins[i % 4 + 1]
-				local soft = skin(new("Beam", {Attachment0 = a, Attachment1 = b, FaceCamera = true, Segments = 1, Width0 = 0.95, Width1 = 0.95, LightEmission = 1, LightInfluence = 0, Brightness = 1.6, TextureSpeed = 0, Transparency = ns(1), Enabled = false}, u.hub), "band")
-				local core = new("Beam", {Attachment0 = a, Attachment1 = b, FaceCamera = true, Segments = 1, Width0 = 0.07, Width1 = 0.07, LightEmission = 1, LightInfluence = 0, Brightness = 2, TextureSpeed = 0, Transparency = ns(1), Enabled = false}, u.hub)
-				u.edge[i] = {soft, core}
+				u.bars[i] = fxPart(u.trim, {Transparency = 1, Size = V3(1, 1, 1), Material = S.SmoothPlastic, CastShadow = false})
 			end
 			u.b = new("BillboardGui", {Size = UDim2.fromOffset(190, 30), LightInfluence = 0, MaxDistance = 140, Enabled = false}, u.hub)
 			u.pill = new("Frame", {AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(100, 24), BackgroundColor3 = RGB(12, 14, 19), BackgroundTransparency = 1, BorderSizePixel = 0}, u.b)
@@ -48147,34 +48267,58 @@ do
 				e.cf = e.ref.CFrame * e.off
 			end
 			local cf, size = e.cf, e.size
-			if u.cf and (u.cf.Position - cf.Position).Magnitude < 0.05 and u.cf.LookVector:Dot(cf.LookVector) > 0.999 and u.cf.UpVector:Dot(cf.UpVector) > 0.999 then
+			local cam = workspace.CurrentCamera
+			local eye = cam and cam.CFrame.Position or cf.Position
+			local n, a, b = plane(cf, size)
+			-- у окна всё ставим с той стороны стены, где стоишь ты
+			local hole = e.hole
+			local face = hole and hole.n or n[1]
+			local turn = (eye - (hole and hole.c or cf.Position)):Dot(face) >= 0 and 1 or -1
+			if u.cf and (not u.frame or u.turn == turn) and (u.cf.Position - cf.Position).Magnitude < 0.05 and u.cf.LookVector:Dot(cf.LookVector) > 0.999 and u.cf.UpVector:Dot(cf.UpVector) > 0.999 then
 				return
 			end
-			u.cf = cf
+			u.cf, u.turn = cf, turn
 			local h = tall(cf, size)
-			u.hub.CFrame = CF(cf.Position + V3(0, h / 2 + 0.95, 0))
-			local n, a, b = plane(cf, size)
-			local flat_ = V3(a[1].X, 0, a[1].Z)
-			flat_ = flat_.Magnitude > 0.05 and flat_.Unit or V3(1, 0, 0)
-			local g = cast(cf.Position, cf.Position - V3(0, h / 2 + 7, 0), {e.d})
-			u.floor = g ~= nil and e.kind ~= 2 -- у окна светится рама, пол не трогаем
-			if u.floor then
-				u.pad.CFrame = CFrame.lookAt(g.Position + V3(0, 0.06, 0), g.Position + V3(0, 0.06, 0) + flat_)
-				local wide = math.min(a[2], 9)
-				u.pad.Size = V3(math.min(n[2], 6) + wide * 0.7 + 3.4, 0.05, wide * 1.6 + 3)
+			local at, along, wide, deep = cf.Position, a[1], a[2], n[2]
+			if u.frame then
+				local c, w, up, t = hole and hole.c or cf.Position, hole and hole.w or a[2], hole and hole.h or b[2], 0.16
+				local thick = (hole and hole.thick or math.min(n[2], 2)) + 0.14
+				local rot = CFrame.lookAt(c, c + face, hole and V3(0, 1, 0) or b[1])
+				for i, q in ipairs({{-w / 2 + t / 2, 0, t, up}, {w / 2 - t / 2, 0, t, up}, {0, up / 2 - t / 2, w - 2 * t, t}, {0, -up / 2 + t / 2, w - 2 * t, t}}) do
+					u.bars[i].Size, u.bars[i].CFrame = V3(q[3], q[4], thick), rot * CF(q[1], q[2], 0)
+				end
+				local out = face * turn * (thick / 2 + 0.5)
+				u.hub.CFrame = CF(c + V3(0, up / 2 + 0.75, 0) + out)
+				at, along, wide, deep, h = c + face * turn * (thick / 2 + 0.8), hole and hole.a or a[1], w, 0, up
+			else
+				u.hub.CFrame = CF(cf.Position + V3(0, h / 2 + 0.95, 0))
 			end
-			-- рама проёма
-			local x, y = a[1] * (a[2] / 2), b[1] * (b[2] / 2)
-			for i, q in ipairs({x + y, x - y, -x - y, y - x}) do
-				u.pins[i].WorldPosition = cf.Position + q
+			local flat_ = V3(along.X, 0, along.Z)
+			flat_ = flat_.Magnitude > 0.05 and flat_.Unit or V3(1, 0, 0)
+			local g = cast(at, at - V3(0, h / 2 + 7, 0), {e.d})
+			u.floor = g ~= nil
+			if g then
+				u.pad.CFrame = CFrame.lookAt(g.Position + V3(0, 0.06, 0), g.Position + V3(0, 0.06, 0) + flat_)
+				wide = math.min(wide, 9)
+				u.pad.Size = V3(math.min(deep, 6) + wide * 0.7 + 3.4, 0.05, wide * 1.6 + 3)
 			end
 		end
 		local function dress(u)
 			local e = u.e
 			local kind = KINDS[e.kind]
 			u.kind, u.cf, u.flash = kind, nil, 1
-			u.solid = solid_(e)
-			u.h.Adornee = e.d
+			if e.kind == 2 and not e.hole and (e.tries or 0) < 2 then
+				-- стена могла догрузиться позже окна
+				e.tries = (e.tries or 0) + 1
+				e.hole = opening(e)
+			end
+			-- окно всегда рисуем рамой по краям проёма. Остальному рама нужна, только если сам предмет невидимый
+			u.frame = e.kind == 2 or not solid_(e)
+			u.h.Adornee = u.frame and u.trim or e.d
+			u.b.AlwaysOnTop = u.frame -- рядом стена, а видно ли окно, уже проверено лучами
+			for _, p in ipairs(u.bars) do
+				p.Color, p.Transparency = kind and kind[5] or OutMod.v.Color, 1
+			end
 			u.l.Text = kind and T(kind[3], kind[4]) or e.d.Name
 			u.wide = 0
 			fit(u)
@@ -48341,11 +48485,10 @@ do
 						u.k += ((u.on and 1 or 0) - u.k) * ease(dt, u.on and 6 or 20)
 						u.flash *= 1 - ease(dt, 3.2)
 						local see = u.k > 0.02 and u.e ~= nil
-						local tag = see and v.Labels and (u.rank or 9) <= 5
-						local rim = see and (u.kind == KINDS[2] or not u.solid)
+						local tag = see and v.Labels and (u.rank or 9) <= 6
 						local pad = see and v["Floor Light"] and u.floor == true
-						if u.h.Enabled ~= (see and u.solid) then
-							u.h.Enabled = see and u.solid
+						if u.h.Enabled ~= see then
+							u.h.Enabled = see
 						end
 						if u.b.Enabled ~= tag then
 							u.b.Enabled = tag
@@ -48353,9 +48496,11 @@ do
 						if u.sg.Enabled ~= pad then
 							u.sg.Enabled = pad
 						end
-						if u.edge[1][1].Enabled ~= rim then
-							for _, q in ipairs(u.edge) do
-								q[1].Enabled, q[2].Enabled = rim, rim
+						local bar = u.frame and see and 0.25 or 1
+						if u.bar ~= bar then
+							u.bar = bar
+							for _, p in ipairs(u.bars) do
+								p.Transparency = bar
 							end
 						end
 						if see then
@@ -48366,18 +48511,10 @@ do
 							local col = base:Lerp(WHITE, 0.55 * u.flash)
 							u.h.OutlineColor, u.h.FillColor = col, base
 							u.h.OutlineTransparency = 1 - fade * b * 0.92
-							u.h.FillTransparency = 1 - clamp(v.Fill + 0.22 * u.flash, 0, 1) * fade * b
+							u.h.FillTransparency = 1 - clamp((u.frame and 0.5 or v.Fill) + 0.22 * u.flash, 0, 1) * fade * b
 							if pad then
 								u.glow.ImageColor3 = AV.dim(base):Lerp(base, 0.6)
 								u.glow.ImageTransparency = 1 - (0.72 + 0.25 * u.flash) * fade * b
-							end
-							if rim then
-								for j, q in ipairs(u.edge) do
-									-- по раме медленно бежит отблеск
-									local s = 0.62 + 0.38 * math.max(0, math.sin(t * 1.6 - j * math.pi / 2)) ^ 2
-									q[1].Color, q[2].Color = cs(AV.dim(base)), cs(col)
-									q[1].Transparency, q[2].Transparency = ns(1 - 0.62 * s * fade), ns(1 - 0.8 * s * fade)
-								end
 							end
 							if tag then
 								local far = ("%d %s"):format(math.max(1, math.round((u.e.far or 0) * 0.28)), T("м", "m"))
