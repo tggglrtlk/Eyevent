@@ -4176,23 +4176,47 @@ do
 		until os.clock() - t0 > 0.00015
 	end
 	-- спрятать деталь. Просят несколько функций сразу, поэтому показываем, только когда отпустили все
-	local veil = {}
+	-- Меняем пачкой раз в 0,7 секунды: иначе на бегу каждый кадр что-то пряталось и карта пересобиралась без остановки
+	local veil, turn, due = {}, {}, false
+	local function flush()
+		due = false
+		local n = 0
+		for d, on in pairs(turn) do
+			turn[d] = nil
+			if (veil[d] ~= nil) == on then
+				pcall(function()
+					d.LocalTransparencyModifier = on and 1 or 0
+				end)
+			end
+			n += 1
+			if n >= 300 then
+				due = true
+				task.delay(0.05, flush)
+				return
+			end
+		end
+	end
+	local function flip(d, on)
+		turn[d] = on
+		if not due then
+			due = true
+			task.delay(0.7, flush)
+		end
+	end
 	local function hide(d, who, on)
 		local q = veil[d]
 		if on then
 			if not q then
 				q = {}
 				veil[d] = q
-				d.LocalTransparencyModifier = 1
+				flip(d, true)
 			end
 			q[who] = true
 		elseif q and q[who] then
 			q[who] = nil
 			if not next(q) then
 				veil[d] = nil
-				pcall(function()
-					d.LocalTransparencyModifier = 0
-				end)
+				flip(d, false)
 			end
 		end
 	end
@@ -4258,6 +4282,14 @@ do
 		end
 	end)
 
+	-- ТЕМП. Каждая правка детали заставляет Roblox пересобрать кусок карты, поэтому за кадр меняем понемногу, сколько бы функций ни работало
+	local pace = {n = 0, jobs = 0}
+	link(RunService.Heartbeat, function()
+		pace.n = 0
+	end)
+	function pace.idle()
+		return pace.jobs == 0
+	end
 	local firstOf, cleaners = {}, {}
 	for _, k in ipairs({"Material", "Reflectance", "Color", "CastShadow"}) do
 		firstOf[k] = {v = setmetatable({}, {__mode = "k"}), n = setmetatable({}, {__mode = "k"})}
@@ -4286,21 +4318,46 @@ do
 							end
 						end
 						d[k] = v
+						pace.n += 1
 					end
 				end
 			end
 		end
 		local function each(my, list, fn)
+			pace.jobs += 1
+			local t0 = os.clock()
 			for i, d in ipairs(list) do
 				if token ~= my then
+					pace.jobs -= 1
 					return false
 				end
 				pcall(fn, d)
-				if i % 500 == 0 then
+				if pace.n >= 90 or i % 32 == 0 and os.clock() - t0 > 0.0006 then
 					task.wait()
+					t0 = os.clock()
 				end
 			end
+			pace.jobs -= 1
 			return true
+		end
+		-- новые детали карты копим и разбираем тем же темпом: загрузка карты больше не вешает игру
+		local fresh, pump = {}, false
+		local function later(d)
+			fresh[#fresh + 1] = d
+			if pump then
+				return
+			end
+			pump = true
+			task.defer(function()
+				while #fresh > 0 and mod.enabled do
+					local list = fresh
+					fresh = {}
+					if not each(token, list, fix) then
+						break
+					end
+				end
+				fresh, pump = {}, false
+			end)
 		end
 		local function scan()
 			token += 1
@@ -4326,9 +4383,7 @@ do
 				end
 				if on then
 					for _, r in ipairs(cfg.roots or {workspace}) do
-						table.insert(conns, r.DescendantAdded:Connect(function(d)
-							task.defer(pcall, fix, d)
-						end))
+						table.insert(conns, r.DescendantAdded:Connect(later))
 					end
 					scan()
 				else
@@ -4343,6 +4398,7 @@ do
 						if not (d:IsA("BlurEffect") and d.Size >= 1) then
 							for k, v in pairs(saved[d]) do
 								d[k] = v
+								pace.n += 1
 							end
 							-- забываем настоящее значение, только когда деталь отпустила последняя функция
 							for k in pairs(saved[d]) do
@@ -4418,7 +4474,11 @@ do
 						best = q
 					end
 				end
-				set.FramerateCap = back and home or best -- выключил функцию - в меню Roblox снова твоё число
+				if back then
+					set.FramerateCap = home
+				elseif type(home) ~= "number" or home <= 0 or best > home then
+					set.FramerateCap = best
+				end -- выключил функцию - в меню Roblox снова твоё число
 			end)
 			local ok = type(setfpscap) == "function" and pcall(setfpscap, n)
 			if not ok and type(setfflag) == "function" then
@@ -4590,8 +4650,8 @@ do
 				{type = "slider", name = "Limit", min = 30, max = 1000, step = 10, default = 1000},
 				{type = "toggle", name = "Unlimited", default = false},
 				-- кадров меньше, чем ты написал: само включает облегчения по одному. Light на глаз не видно, Medium убирает тени и частицы игры, Strong сильно упрощает картинку
-				{type = "list", name = "Help Reach It", options = {"Off", "Light", "Medium", "Strong"}, default = 3},
-				{type = "toggle", name = "Steady FPS", default = true}, -- держит ровное число вместо скачков
+				{type = "list", name = "Help Reach It", options = {"Off", "Light", "Medium", "Strong"}, default = 1},
+				{type = "toggle", name = "Steady FPS", default = false}, -- держит ровное число вместо скачков
 				{type = "toggle", name = "Counter", default = true},
 				{type = "toggle", name = "Light Effects", default = false}, -- эффекты мира и меню считаются вдвое реже. То, что надето на тебя, всегда едет ровно
 			},
@@ -4811,7 +4871,7 @@ do
 					map.walk("part", at, function(d)
 						-- крупнее деталь - дальше она видна
 						local size = d.Size.Magnitude
-						local away = size < small * 1.8 and (d.Position - eye).Magnitude > far * (0.5 + size / small)
+						local away = size < small * 1.8 and (d.Position - eye).Magnitude > far * (0.5 + size / small) * (hidden[d] and 0.85 or 1)
 						if away and not hidden[d] and d.Transparency < 1 and not isMine(d) and not ofPlayer(d) then
 							hidden[d] = true
 							hide(d, "detail", true)
@@ -5029,7 +5089,7 @@ do
 		BackMod = Module({
 			name = "Background FPS",
 			cat = "Boost",
-			settings = {{type = "slider", name = "FPS", min = 5, max = 60, step = 5, default = 15}},
+			settings = {{type = "slider", name = "FPS", min = 5, max = 60, step = 5, default = 30}},
 			onToggle = function(on)
 				if on and type(setfpscap) ~= "function" then
 					toast("This executor can't change the FPS limit")
@@ -5049,12 +5109,20 @@ do
 				pcall(setfpscap, BackMod.v.FPS)
 			end
 		end)
-		link(UIS.WindowFocused, function()
+		local function home()
 			perf.back = nil
 			if was then
 				pcall(setfpscap, was)
 				was = nil
 				perf.recap()
+			end
+		end
+		link(UIS.WindowFocused, home)
+		-- Roblox не всегда говорит, что ты вернулся. Двинул мышкой или нажал - значит, ты в игре
+		link(UIS.InputBegan, home)
+		link(UIS.InputChanged, function()
+			if was then
+				home()
 			end
 		end)
 	end
@@ -5085,7 +5153,7 @@ do
 					end
 					local eye, far = cam.CFrame.Position, Cull.v.Distance
 					map.walk("part", at, function(d)
-						local away = (d.Position - eye).Magnitude - d.Size.Magnitude / 2 > far
+						local away = (d.Position - eye).Magnitude - d.Size.Magnitude / 2 > far * (hidden[d] and 0.88 or 1)
 						if away and not hidden[d] and d.Transparency < 1 and not isMine(d) then
 							hidden[d] = true
 							hide(d, "cull", true)
@@ -5219,14 +5287,26 @@ do
 				end)
 			end
 		end)
+		local away = false
+		local function home()
+			if away then
+				away = false
+				render(true)
+			end
+		end
 		link(UIS.WindowFocusReleased, function()
 			if Afk.enabled then
-				render(false)
+				away = true
+				task.delay(4, function()
+					if away and Afk.enabled then
+						render(false)
+					end
+				end)
 			end
 		end)
-		link(UIS.WindowFocused, function()
-			render(true)
-		end)
+		link(UIS.WindowFocused, home)
+		link(UIS.InputBegan, home)
+		link(UIS.InputChanged, home)
 	end
 
 	-- НОВОЕ В v12
@@ -5678,13 +5758,10 @@ do
 		})
 	end
 
-	-- лестница оптимизации: от незаметного к сильному
-	local CHAIN = {SmallShadows, UiCull, Water, FxCull, Grass, Physics, Sounds, -- Light: на глаз ничего не меняется
-		Shadows, Post, Particles, Lights, Shine, Air, -- Medium
-		Lod, Avatars, Fast, Textures, Pbr, Meshes, Potato, Cull, -- Max
-		Detail, LightUi, Outline, Quality, FpsMod, -- Ultra 1000
-		Hide} -- Insane: видно только карту и тебя
-	local owned = {}
+	-- ЧЕСТНЫЙ БУСТ. Раньше он включал двадцать с лишним функций разом, и каждая перекрашивала, прятала или разбирала тысячи деталей карты. Roblox
+	-- из-за этого заново собирал картинку каждый кадр, и вместо прибавки FPS падал в разы. Теперь буст карту не трогает: только общие
+	-- настройки света, качества и эффектов. Шаги идут по одному, до и после каждого меряем FPS. Стало хуже - шаг сразу отменяется
+	local Boost, Auto
 	local function low(on)
 		if perf.low ~= on then
 			perf.low = on
@@ -5693,19 +5770,151 @@ do
 			end
 		end
 	end
-	local Boost
-	local function climb(who, n)
-		for i, m in ipairs(CHAIN) do
-			if i <= n and not m.enabled then
-				owned[m] = who
-				if m == Quality then
-					m.changed("Level", Boost.v["Keep Sharp"] and 6 or 1)
-				end
-				setEnabled(m, true)
-			elseif i > n and owned[m] == who then
-				owned[m] = nil
-				setEnabled(m, false)
+	local function step(m, before)
+		return {name = m.name, taken = function()
+			return m.enabled
+		end, set = function(on)
+			if on and before then
+				before()
 			end
+			m.quiet = true -- включил буст, поэтому молча
+			setEnabled(m, on)
+			m.quiet = nil
+		end}
+	end
+	local CHAIN = {
+		step(Outline), step(Air), step(Water), step(UiCull), step(FxCull), -- Gentle: на глаз почти ничего не меняется
+		{name = "Shadows", set = function(on) -- тени выключаем одним переключателем, а не у каждой детали
+			holdShadows("boost", on)
+		end}, step(Fast), step(Grass), -- Medium
+		step(Quality, function()
+			Quality.changed("Level", Boost.live and Boost.v.Level < 5 and Boost.v["Keep Sharp"] and 6 or Boost.live and 1 or 6)
+		end), step(Post), step(Particles), -- Max
+		step(Lights), step(Avatars), -- Ultra
+		step(Hide)} -- Insane: видно только карту и тебя
+	local LEVEL = {5, 8, 11, 13, 14}
+	local want, done, bad, busy = {}, {}, {}, false
+	local seen = {} -- first - FPS до буста, now - последний замер, off - что отменили
+	local function top()
+		local n = 0
+		for _, x in pairs(want) do
+			n = math.max(n, x)
+		end
+		return n
+	end
+	-- FPS за sec секунд. Берём середину: случайный рывок замер не портит
+	local function gauge(sec)
+		local t, list = 0, {}
+		while t < sec and not AV.gone do
+			local dt = RunService.RenderStepped:Wait()
+			if type(dt) ~= "number" then
+				dt = 1 / 60
+			end
+			t += dt
+			list[#list + 1] = dt
+		end
+		table.sort(list)
+		return 1 / math.max(1e-4, list[math.max(1, math.ceil(#list / 2))] or 1 / 60)
+	end
+	-- подождать, пока чистилки закончат, потом ещё чуть-чуть
+	local function settle(sec)
+		local t0 = os.clock()
+		repeat
+			task.wait(0.1)
+		until pace.idle() and os.clock() - t0 > sec or os.clock() - t0 > 6 or AV.gone
+	end
+	local function trim()
+		local n = top()
+		for i = #CHAIN, 1, -1 do
+			if i > n and done[i] then
+				done[i] = nil
+				pcall(CHAIN[i].set, false)
+			end
+		end
+	end
+	local function tell(over)
+		local mod = Boost.live and Boost or Auto.live and Auto
+		if not mod or not seen.first then
+			return
+		end
+		local ru = AV.menu and AV.menu.ru
+		local a, b = math.floor(seen.first + 0.5), math.floor((seen.now or seen.first) + 0.5)
+		local line = ru and "Было " .. a .. " FPS, стало " .. b or "Was " .. a .. " FPS, now " .. b
+		if not over then
+			line ..= ru and ", подбираю..." or ", still tuning..."
+		elseif b < a * 1.04 then
+			line = ru and b .. " FPS. Игра уже идёт на максимум" or b .. " FPS. The game already runs at its best"
+		end
+		pcall(mod.setStatus, mod == Boost and "Level" or "Target FPS", line, b >= a * 0.97 and RGB(120, 230, 150) or RGB(255, 206, 120))
+		if over and AV.toast then
+			pcall(AV.toast, line)
+		end
+	end
+	local function work()
+		if busy then
+			return
+		end
+		busy = true
+		task.spawn(function()
+			settle(0.3)
+			local was = gauge(1)
+			seen.first = seen.first or was
+			local tried = false
+			while not AV.gone do
+				local pick
+				for i = 1, top() do
+					local s = CHAIN[i]
+					if not done[i] and not bad[i] and not (s.taken and s.taken()) then
+						pick = i
+						break
+					end
+				end
+				if not pick or Auto.live and not Boost.live and was >= Auto.v["Target FPS"] then
+					break
+				end
+				local s = CHAIN[pick]
+				tried = true
+				done[pick] = true
+				pcall(s.set, true)
+				settle(0.5)
+				local now = gauge(0.8)
+				if now < was * 0.88 and done[pick] then
+					-- стало хуже. Проверяем, что виноват именно этот шаг, а не ты повернулся к тяжёлому месту
+					done[pick] = nil
+					pcall(s.set, false)
+					settle(0.5)
+					local again = gauge(0.8)
+					if again > now * 1.1 then
+						bad[pick] = true
+					elseif pick <= top() then
+						done[pick] = true
+						pcall(s.set, true)
+						settle(0.3)
+					end
+					now = again
+				end
+				was, seen.now = now, now
+				tell(false)
+			end
+			busy = false
+			trim()
+			if tried then
+				tell(true)
+			end
+		end)
+	end
+	local function climb(who, n)
+		want[who] = n > 0 and n or nil
+		trim()
+		if top() == 0 then
+			seen, bad = {}, {}
+		else
+			work()
+		end
+	end
+	AV.boostTest = function()
+		return CHAIN, done, bad, seen, function()
+			return busy
 		end
 	end
 
@@ -5834,33 +6043,48 @@ do
 		})
 	end
 
-	local LEVEL = {7, 13, 21, #CHAIN - 1, #CHAIN}
 	FpsMod.steps = {0, LEVEL[1], LEVEL[2], LEVEL[3]}
 	FpsMod.reach = function(n)
 		climb("fps", n)
+	end
+	-- потолок кадров буст только поднимает, никогда не опускает
+	local lid
+	local function uncap(on)
+		if on and not lid and not FpsMod.live and type(setfpscap) == "function" and type(getfpscap) == "function" then
+			local ok, n = pcall(getfpscap)
+			if ok and type(n) == "number" and n > 0 and n < 240 then
+				lid = n
+				pcall(setfpscap, 240)
+			end
+		elseif not on and lid then
+			pcall(setfpscap, lid)
+			lid = nil
+		end
 	end
 	Boost = Module({
 		name = "FPS Boost",
 		cat = "Boost",
 		group = "boost",
-		settings = {{type = "list", name = "Level", options = {"Light", "Medium", "Max", "Ultra 1000", "Insane"}, default = 2},
+		settings = {{type = "list", name = "Level", options = {"Gentle", "Medium", "Max", "Ultra 1000", "Insane"}, default = 4},
 			{type = "toggle", name = "Keep Sharp", default = true}}, -- не опускать качество до самого низкого, от него экран мыльный
 		onToggle = function(on)
-			low(on)
+			low(on and Boost.v.Level >= 3)
+			uncap(on)
 			climb("boost", on and LEVEL[Boost.v.Level] or 0)
 		end,
-		onChange = function()
+		onChange = function(name)
 			if Boost.live then
-				climb("boost", LEVEL[Boost.v.Level])
-				if owned[Quality] then
-					Quality.changed("Level", Boost.v["Keep Sharp"] and 6 or 1)
+				low(Boost.v.Level >= 3)
+				if name == "Keep Sharp" and done[9] then
+					Quality.changed("Level", Boost.v.Level < 5 and Boost.v["Keep Sharp"] and 6 or 1)
 				end
+				climb("boost", LEVEL[Boost.v.Level])
 			end
 		end,
 	})
 
 	-- AUTO OPTIMIZER: сам включает ступени, пока FPS не станет выше цели
-	local autoLoop, Auto = Loop(), nil
+	local autoLoop = Loop()
 	Auto = Module({
 		name = "Auto Optimizer",
 		cat = "Boost",
@@ -5869,7 +6093,7 @@ do
 		onToggle = function(on)
 			autoLoop.off()
 			if on then
-				local t, n, step = 0, 0, 0
+				local t, n, slow = 0, 0, 0
 				autoLoop.on(function(dt)
 					t, n = t + dt, n + 1
 					if t < 2.5 then
@@ -5877,15 +6101,12 @@ do
 					end
 					local fps = n / t
 					t, n = 0, 0
-					if fps < Auto.v["Target FPS"] and step < LEVEL[4] then
-						step += 1
-						if step == 1 then
-							low(true)
-							toast("Auto: lite effects")
-						else
-							climb("auto", step - 1)
-							toast("Auto: " .. CHAIN[step - 1].name)
-						end
+					-- не хватает FPS дважды подряд: пробуем следующий шаг
+					slow = fps < Auto.v["Target FPS"] * 0.95 and slow + 1 or 0
+					if slow >= 2 and not busy then
+						slow = 0
+						low(true)
+						climb("auto", LEVEL[4])
 					end
 				end)
 			else
@@ -37437,13 +37658,60 @@ do
 		LOCK[i] = n
 	end
 	LOCK[17], LOCK[18] = "Same As Cursor", "Hidden"
-	local was = nil
-	local function back()
-		if was ~= nil then
-			UIS.MouseIconEnabled = was
-			was = nil
+	-- СИСТЕМНУЮ СТРЕЛКУ прячем тремя способами сразу: выключаем значок, просим движок скрыть его силой и подменяем картинку на пустую.
+	-- Многие игры включают стрелку обратно каждый кадр, поэтому следим и сразу гасим снова
+	local was, icon, blank = nil, nil, nil
+	local wires, again = {}, 0
+	local function force(on)
+		pcall(function()
+			UIS.OverrideMouseIconBehavior = Enum.OverrideMouseIconBehavior[on and "ForceHide" or "None"]
+		end)
+	end
+	local function mute()
+		if was == nil then
+			was, icon = UIS.MouseIconEnabled, UIS.MouseIcon
+		end
+		if UIS.MouseIconEnabled then
+			UIS.MouseIconEnabled = false
+		end
+		if blank and UIS.MouseIcon ~= blank then
+			icon = UIS.MouseIcon
+			UIS.MouseIcon = blank
 		end
 	end
+	local function back()
+		for _, c in ipairs(wires) do
+			c:Disconnect()
+		end
+		wires = {}
+		if was ~= nil then
+			force(false)
+			UIS.MouseIconEnabled = was
+			UIS.MouseIcon = icon or ""
+			was, icon = nil, nil
+		end
+	end
+	local function guardIcon()
+		again = 0
+		for _, k in ipairs({"MouseIconEnabled", "MouseIcon"}) do
+			wires[#wires + 1] = UIS:GetPropertyChangedSignal(k):Connect(function()
+				-- не больше трёх раз за кадр, чтобы не спорить с игрой бесконечно
+				if CurMod.live and again < 3 then
+					again += 1
+					mute()
+				end
+			end)
+		end
+		force(true)
+		if not blank and AV.fs.ok then
+			AV.fs.write("cache/cur_blank.png", "\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\032\000\000\000\032\008\006\000\000\000\115\122\122\244\000\000\000\026\073\068\065\084\120\218\237\193\001\001\000\000\000\130\032\255\175\110\072\064\001\000\000\000\239\006\016\032\000\001\201\181\195\177\000\000\000\000\073\069\078\068\174\066\096\130")
+			AV.fs.use("cache/cur_blank.png", function(id)
+				blank = id
+			end)
+		end
+	end
+	-- та же фигурка буквой: если картинка не загрузилась, курсор всё равно на месте
+	local GLYPH = {"➤", "♥", "★", "●", "○", "◎", "✚", "🐾", "◆", "☾", "✿", "⚡", "⌖", "◉", "✦", "☀"}
 	CurMod = Module({
 		name = "Cursor",
 		cat = "Screen",
@@ -37479,6 +37747,12 @@ do
 			local edge = photo(pic, "cur_edge", {ImageRectSize = V2(128, 128)})
 			local fill = photo(pic, "cur_fill", {ImageRectSize = V2(128, 128)})
 			local tone = new("UIGradient", {Rotation = 70}, fill)
+			local sign = new("TextLabel", {BackgroundTransparency = 1, AnchorPoint = V2(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1.3, 1.3), TextScaled = true, Font = Enum.Font.GothamBold,
+				TextColor3 = WHITE, Text = "", Visible = false}, pic)
+			local tone2 = new("UIGradient", {Rotation = 70}, sign)
+			local rim = new("UIStroke", {Color = BLACK, Thickness = 1.5, Transparency = 0.25}, sign)
+			local age = 0
+			guardIcon()
 			local kind, press, vel, lean, last, was_ = 0, 1, 0, 0, nil, nil
 			local a1, a2
 			local function click()
@@ -37505,13 +37779,16 @@ do
 					size = v["Lock Size"]
 				end
 				local see = n <= 16 and UIS.MouseEnabled ~= false and not (AV.menuOpen_ and AV.menuOpen_())
+				again = 0
 				if UIS.MouseEnabled ~= false then
-					if was == nil then
-						was = UIS.MouseIconEnabled
-					end
-					if UIS.MouseIconEnabled then
-						UIS.MouseIconEnabled = false
-					end
+					mute()
+				end
+				-- картинка готова? Пока нет - показываем букву
+				age += dt
+				local ready = fill.Image ~= "" and fill.IsLoaded
+				if ready == sign.Visible or age < 0.5 then
+					sign.Visible = not ready and age > 0.35
+					fill.Visible = not sign.Visible
 				end
 				hub.Visible = see
 				if not see then
@@ -37521,6 +37798,7 @@ do
 					kind = n
 					local ro = V2((n - 1) % 4 * 128, math.floor((n - 1) / 4) * 128)
 					edge.ImageRectOffset, fill.ImageRectOffset = ro, ro
+					sign.Text, sign.Rotation = GLYPH[n] or "●", n == 1 and -135 or 0
 				end
 				local down = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
 				if down and not was_ then
@@ -37547,9 +37825,11 @@ do
 				if c1 ~= a1 or c2 ~= a2 then
 					a1, a2 = c1, c2
 					tone.Color = ColorSequence.new(c2, c1)
+					tone2.Color = tone.Color
 					haze.ImageColor3 = c1
 				end
-				edge.Visible, haze.Visible = v.Outline, v.Glow
+				edge.Visible, haze.Visible = v.Outline and not sign.Visible, v.Glow
+				rim.Enabled = v.Outline
 			end, true)
 		end,
 	})
@@ -43901,7 +44181,7 @@ do
 			{"Sky Shaders", true, {Preset = 18}}, {"Bright Night", true}, {"Graphics", true, {Preset = 5, Intensity = 0.4}}, {"Smooth Picture", true}, {"DBD Movement", true},
 			{"Sky Lanterns", false}, {"Air Dust", false}, {"Snow", WINTER, {Count = 260}}}},
 		{"Max FPS Setup", {
-			{"FPS Boost", true}, {"Auto Optimizer", true}, {"Smart Effects", true}, {"Fast Lighting", true}, {"Light Meshes", true}, {"No Grass", true}, {"Physics Saver", true}, {"AFK Saver", true},
+			{"FPS Boost", true, {Level = 4}}, {"Smart Effects", true},
 			{"No Blur", true}, {"DBD Movement", false} }},
 	}
 	local kept, mods, busy = {}, {}, false
@@ -44082,6 +44362,12 @@ do
 		local q = AV.pack and AV.pack[name]
 		return q ~= nil and AV.fs.ok and (q[4] ~= nil or AV.fs.has("cache/p18_" .. name .. "." .. q[1]) or AV.packData(name) ~= nil)
 	end
+	task.delay(16, function()
+		if not AV.gone and AV.fs.ok and AV.toast and not AV.packHas("sc_iris") then
+			pcall(AV.toast, AV.menu and AV.menu.ru and "Картинки не скачались, поэтому часть функций выглядит проще. Проверь интернет и перезапусти скрипт"
+				or "Pictures are missing, so some effects look simpler. Check your internet and run the script again")
+		end
+	end)
 	-- через полминуты после запуска спокойно раскладываем по папке всё остальное, по одной картинке. Дальше большой файл уже не нужен
 	task.delay(30, function()
 		if not AV.fs.ok or AV.gone then
