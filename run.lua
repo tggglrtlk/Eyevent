@@ -2,7 +2,7 @@
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/NAME/Eyevent/main/run.lua"))("NAME")
 -- Картинки и заставка (21 МБ) качаются один раз. Новая версия - это обычно только код, около 2 МБ
 local who = ...
-local VERSION, CODE = "21.6", 2457943
+local VERSION, CODE = "21.7", 3610654
 local BIG = {
 	{file = "pictures", hash = "50a188a9", size = 15787479, get = "EyeventPictures", ru = "картинки, 15 МБ", en = "pictures, 15 MB"},
 	{file = "movie", hash = "6caad9ae", size = 6336102, get = "EyeventMovie", ru = "заставка, 6 МБ", en = "intro, 6 MB"},
@@ -114,7 +114,7 @@ end
 -- 1. код
 local src = files and read(MAIN) or nil
 if not good(src, CODE, "AV.loadConfigs") then
-	show(say("Eyevent: загружаю версию ", "Eyevent: loading version ") .. VERSION .. say(", 2 МБ...", ", 2 MB..."))
+	show(say("Eyevent: загружаю версию ", "Eyevent: loading version ") .. VERSION .. say(", 4 МБ...", ", 4 MB..."))
 	task.wait(0.1)
 	src = get("Eyevent.lua?v=" .. VERSION, CODE, "AV.loadConfigs")
 	if not src then
